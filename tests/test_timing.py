@@ -75,3 +75,10 @@ def test_to_csv_seq_counts_repeats(tmp_path):
         t.mark("t1", "executed", ts=ts)
     rows = list(csv.DictReader(t.to_csv(tmp_path / "t.csv").open(newline="")))
     assert [r["seq"] for r in rows] == ["0", "1", "2"]
+
+
+def test_to_csv_is_utf8(tmp_path):
+    t = StageTimer()
+    t.mark("任务-ü", "capture", ts=1.0)
+    path = t.to_csv(tmp_path / "t.csv")
+    assert "任务-ü" in path.read_bytes().decode("utf-8")

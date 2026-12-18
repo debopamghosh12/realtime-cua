@@ -64,7 +64,7 @@ class StageTimer:
         for r in records:
             task_start[r.task_id] = min(r.ts, task_start.get(r.task_id, r.ts))
         seq: Counter[tuple[str, str]] = Counter()
-        with path.open("w", newline="") as f:
+        with path.open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(CSV_COLUMNS)
             for r in records:

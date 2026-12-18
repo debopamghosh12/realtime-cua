@@ -218,3 +218,142 @@ async def test_trigger_never_raises_on_hook_thread_when_loop_closes_mid_call():
     ks._loop = ClosingLoop()
     ks.trigger()  # must not raise: an exception here would kill the pynput listener
     assert ks.killed
+
+
+# ---------- only a human Esc kills ----------
+
+def test_pynput_injected_esc_is_ignored():
+    hits = []
+    on_press = make_pynput_on_press(lambda: hits.append(1), esc_key="esc")
+    on_press("esc", True)  # synthetic (agent-sent) Esc
+    assert hits == []
+    on_press("esc", False)  # real keyboard
+    assert hits == [1]
+
+
+def test_pynput_listener_reports_injected_events():
+    assert PynputEscListener.reports_injected is True
+
+
+class GateClock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+async def test_keyboard_backend_ignores_esc_while_agent_sends_keys():
+    clock = GateClock()
+    listener = FakeListener("keyboard")  # no injected flag -> gated
+    ks = KillSwitch(listeners=[lambda: listener], clock=clock)
+    ks.arm(spare={asyncio.current_task()})
+    with ks.sending_keys():
+        listener.on_esc()
+    assert not ks.killed
+
+
+async def test_keyboard_gate_stays_closed_briefly_after_sending():
+    clock = GateClock()
+    listener = FakeListener("keyboard")
+    ks = KillSwitch(listeners=[lambda: listener], clock=clock)
+    ks.arm(spare={asyncio.current_task()})
+    with ks.sending_keys():
+        pass
+    clock.now += KillSwitch.AGENT_INPUT_GRACE_S / 2  # hook thread delivers the synthetic Esc late
+    listener.on_esc()
+    assert not ks.killed
+    clock.now += KillSwitch.AGENT_INPUT_GRACE_S  # human Esc after the window
+    listener.on_esc()
+    assert ks.killed
+
+
+async def test_pynput_backend_is_not_gated_while_agent_sends_keys():
+    class InjectedAwareListener(FakeListener):
+        reports_injected = True
+
+    listener = InjectedAwareListener("pynput")
+    ks = KillSwitch(listeners=[lambda: listener])
+    ks.arm(spare={asyncio.current_task()})
+    with ks.sending_keys():
+        listener.on_esc()  # pynput already filtered injected keys, so this is a human
+    assert ks.killed
+
+
+def test_sending_keys_counts_concurrent_senders():
+    clock = GateClock()
+    ks = KillSwitch(listeners=[], clock=clock)
+    inside, release = threading.Event(), threading.Event()
+
+    def other_sender():
+        with ks.sending_keys():
+            inside.set()
+            release.wait(2)
+
+    t = threading.Thread(target=other_sender)
+    t.start()
+    inside.wait(2)
+    with ks.sending_keys():
+        pass
+    clock.now += 10
+    assert ks.agent_sending_keys()  # the other thread is still sending
+    release.set()
+    t.join()
+    clock.now += 10
+    assert not ks.agent_sending_keys()
+
+
+# ---------- trigger before arm ----------
+
+async def test_wait_returns_when_triggered_before_arm():
+    ks = KillSwitch(listeners=[])
+    ks.trigger()
+    async with asyncio.timeout(0.5):
+        await ks.wait()
+
+
+async def test_arm_after_trigger_processes_the_kill():
+    ks = KillSwitch(listeners=[lambda: FakeListener()])
+    seen = []
+    ks.on_kill(lambda: seen.append("ran"))
+    ks.trigger()
+    victim = asyncio.create_task(asyncio.sleep(10))
+    ks.arm(spare={asyncio.current_task()})
+    async with asyncio.timeout(0.5):
+        await ks.wait()
+    await asyncio.sleep(0)
+    assert victim.cancelled() and seen == ["ran"]
+
+
+# ---------- arm twice ----------
+
+async def test_arm_twice_replaces_the_first_hook():
+    made = []
+
+    def factory():
+        made.append(FakeListener())
+        return made[-1]
+
+    ks = KillSwitch(listeners=[factory])
+    ks.arm()
+    ks.arm()
+    assert len(made) == 2 and made[0].stopped and not made[1].stopped
+
+
+# ---------- startup health log ----------
+
+async def test_arm_logs_ready_with_backend(caplog):
+    caplog.set_level("INFO", logger="realtime_cua.safety")
+    KillSwitch(listeners=[lambda: FakeListener(fail=True), lambda: FakeListener("keyboard")]).arm()
+    messages = [(r.levelname, r.getMessage()) for r in caplog.records]
+    assert any(level == "WARNING" and "fake" in msg and "hook not available" in msg for level, msg in messages)
+    assert any(level == "INFO" and "READY" in msg and "keyboard" in msg for level, msg in messages)
+
+
+async def test_waiter_started_before_arm_wakes_on_trigger_from_thread():
+    ks = KillSwitch(listeners=[])
+    waiter = asyncio.create_task(ks.wait())
+    await asyncio.sleep(0.01)
+    threading.Thread(target=ks.trigger).start()
+    async with asyncio.timeout(0.5):
+        await waiter
