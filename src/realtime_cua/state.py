@@ -86,13 +86,20 @@ class LatestFrame:
 
 @dataclass(frozen=True)
 class Intent:
-    version: int
+    version: int  # identity of the instruction: a bump means "drop work for the old one"
     text: str
     ts: float
+    task_id: str | None = None
+    revision: int = 0  # text refinements (partial transcripts) within one version
+    final: bool = False  # True once the transcript for this instruction is final
 
 
 class IntentState:
-    """Current instruction. Every ``set``/``clear`` is a new intent and bumps the version."""
+    """Current instruction.
+
+    ``set``/``clear`` start a new intent and bump the version. ``revise`` refines the
+    text of the current intent (a growing partial transcript) without a bump.
+    """
 
     def __init__(self, clock: Clock = time.perf_counter) -> None:
         self._clock = clock
@@ -103,8 +110,14 @@ class IntentState:
     def current(self) -> Intent:
         return self._intent
 
-    def set(self, text: str, ts: float | None = None) -> Intent:
-        self._intent = Intent(self._intent.version + 1, text, self._clock() if ts is None else ts)
+    def set(self, text: str, ts: float | None = None, task_id: str | None = None, final: bool = False) -> Intent:
+        self._intent = Intent(self._intent.version + 1, text, self._clock() if ts is None else ts, task_id, 0, final)
+        self._notifier.notify()
+        return self._intent
+
+    def revise(self, text: str, ts: float | None = None, final: bool = False) -> Intent:
+        i = self._intent
+        self._intent = Intent(i.version, text, self._clock() if ts is None else ts, i.task_id, i.revision + 1, final)
         self._notifier.notify()
         return self._intent
 
@@ -119,6 +132,15 @@ class IntentState:
             return i if i.version > since_version else None
 
         return await _wait_until(self._notifier, changed, timeout)
+
+    async def wait_update(self, since_version: int, since_revision: int, timeout: float | None = None) -> Intent | None:
+        """Current intent once it is newer than (version, revision), revisions included; None on timeout."""
+
+        def updated() -> Intent | None:
+            i = self._intent
+            return i if (i.version, i.revision) > (since_version, since_revision) else None
+
+        return await _wait_until(self._notifier, updated, timeout)
 
 
 # ---------- action queue ----------

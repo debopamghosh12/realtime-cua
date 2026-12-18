@@ -7,7 +7,8 @@ from realtime_cua.timing import STAGES, StageTimer
 
 
 def test_stage_names():
-    assert STAGES == ("speech_end", "capture", "stt", "infer_start", "first_token", "action_ready", "executed")
+    assert STAGES == ("speech_start", "first_partial", "speech_end", "capture", "stt", "infer_start",
+                      "first_token", "action_ready", "executed")
 
 
 def test_mark_uses_clock_and_records_task():

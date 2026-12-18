@@ -80,6 +80,15 @@ Tasks 1–2 were built to a revised brief. Later tasks must use these names inst
   - The dxcam camera is never released: dxcam 0.3.0 releases its duplicator twice and the process crashes.
   - `check_capture_matches_input` moves to Task 12, where pyautogui is introduced.
   - Measured on 1920×1080: dxcam reaches 30 FPS with grabs of about 2–4 ms; mss reaches 14 FPS at about 53 ms per grab.
+- Listen (Task 5 as built), split across `audio.py`, `vad.py`, `stt.py` and `listen.py`:
+  - **Audio:** `MicSource(device, 16000, 30 ms)` records at 16 kHz, or at the device's own rate with resampling. `list_input_devices()` and `resolve_device(index | name part)` pick the mic.
+  - **VAD:** `EnergyVAD` uses an adaptive noise floor.
+  - **STT:** `WhisperTranscriber("base.en", cpu, int8)`.
+  - **Loop:** `ListenLoop(intents, timer, transcriber, source, ListenConfig, killed, on_event)`. `run()` reads the mic, and `inject(text, task_id)` is text injection for the benchmark.
+  - **IntentState:** now has `revise()`, which updates the text without a version bump, and `Intent` gained `task_id`, `revision` and `final`. `wait_update(version, revision)` wakes on revisions as well.
+  - **IntentTracker:** the first transcript of an utterance bumps the version. Growing partials and ASR wobble only revise. A correction ("... no, Calculator"), even after a pause, or replaced content bumps again. A late final from an older utterance never overwrites a newer intent.
+  - **Stages:** `speech_start`, `first_partial`, `speech_end`, `stt` (the final transcript).
+  - **Measured end of speech → final:** about 0.7–1.1 s with `tiny.en` and about 1.2–2.3 s with `base.en`; 600 ms of that is silence detection. A full sub-1 s path therefore has to act on partials (the first-partial bump), not wait for the final.
 
 ---
 

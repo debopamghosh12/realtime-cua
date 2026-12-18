@@ -1,0 +1,389 @@
+"""Listen loop: microphone -> VAD -> streaming speech-to-text -> IntentState.
+
+While someone speaks, the growing utterance is re-transcribed every
+``partial_interval_ms`` (partial transcripts). When they stop for
+``silence_end_ms`` the utterance is transcribed once more (final transcript).
+
+``IntentTracker`` decides what each transcript does to ``IntentState``:
+- the first transcript of an utterance starts a new intent (version bump);
+- growing or slightly re-worded partials only revise its text;
+- a correction ("open Notepad... no, Calculator") or replaced content bumps again.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import itertools
+import logging
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from typing import Callable
+
+import numpy as np
+
+from realtime_cua.audio import AudioSource
+from realtime_cua.state import Intent, IntentState
+from realtime_cua.stt import Transcriber, is_noise_transcript, normalize
+from realtime_cua.timing import StageTimer
+from realtime_cua.vad import EnergyVAD
+
+log = logging.getLogger(__name__)
+
+CORRECTION_MARKERS = tuple(m.split() for m in (
+    "no", "nope", "actually", "wait", "i mean", "sorry", "scratch that", "instead", "not that", "rather",
+))
+CONTINUATION_WORDS = frozenset({"and", "then", "also", "plus"})
+
+
+# ---------- intent decisions ----------
+
+def _same_word(a: str, b: str) -> bool:
+    return a == b or SequenceMatcher(None, a, b).ratio() >= 0.8
+
+
+def _correction_after(words: list[str], seen: int) -> bool:
+    """A correction marker followed by at least one word, where that word is new since ``seen`` words."""
+    for i in range(len(words)):
+        for marker in CORRECTION_MARKERS:
+            end = i + len(marker)
+            if words[i:end] == marker and seen <= end < len(words):
+                return True
+    return False
+
+
+@dataclass
+class _UtteranceIntent:
+    start_ts: float
+    prev_task: str | None  # the utterance just before, if this one started soon enough to extend it
+    has_intent: bool = False
+    prefix: str = ""
+    last_norm: str = ""
+    seen_words: int = 0  # word count at the last bump
+
+
+class IntentTracker:
+    """Turns transcripts into IntentState bumps and revisions, one utterance at a time.
+
+    Transcripts may arrive late (a final is computed in the background while the
+    next utterance has already started), so state is kept per utterance and a late
+    transcript never overwrites an intent that a newer utterance already set.
+    """
+
+    def __init__(self, intents: IntentState, continuation_window_s: float = 2.0, keep: int = 8) -> None:
+        self._intents = intents
+        self._window = continuation_window_s
+        self._keep = keep
+        self._utts: dict[str, _UtteranceIntent] = {}
+        self._latest: str | None = None
+        self._last_end: tuple[str, float] | None = None
+
+    def begin_utterance(self, task_id: str, start_ts: float) -> None:
+        prev = self._last_end
+        follows = prev is not None and start_ts - prev[1] <= self._window
+        self._utts[task_id] = _UtteranceIntent(start_ts, prev[0] if follows else None)
+        self._latest = task_id
+        while len(self._utts) > self._keep:
+            self._utts.pop(next(iter(self._utts)))
+
+    def end_utterance(self, end_ts: float, task_id: str | None = None) -> None:
+        tid = task_id or self._latest
+        if tid is not None:
+            self._last_end = (tid, end_ts)
+
+    def reset(self) -> None:
+        """Forget the previous utterance (e.g. after a text injection)."""
+        self._last_end = None
+
+    def update(self, text: str, ts: float, final: bool, task_id: str | None = None) -> str:
+        """Apply a transcript; returns "bump", "revise", "none" (noise) or "stale" (superseded)."""
+        tid = task_id or self._latest
+        u = self._utts.get(tid) if tid else None
+        if u is None or is_noise_transcript(text):
+            return "none"
+        current = self._intents.current
+        if u.has_intent and current.task_id != tid:
+            return "stale"
+        if not u.has_intent and self._is_newer(current.task_id, u):
+            return "stale"
+        if not u.has_intent:
+            words = normalize(text).split()
+            starter = words[0] in CONTINUATION_WORDS or any(words[:len(m)] == m for m in CORRECTION_MARKERS)
+            if starter and u.prev_task is not None and current.task_id == u.prev_task:
+                u.prefix = current.text.strip() + " "
+            return self._bump(tid, u, u.prefix + text.strip(), ts, final)
+        full = u.prefix + text.strip()
+        if self._meaningful_change(u, normalize(full)):
+            return self._bump(tid, u, full, ts, final)
+        self._intents.revise(full, ts, final=final)
+        u.last_norm = normalize(full)
+        return "revise"
+
+    def _is_newer(self, other_task: str | None, u: _UtteranceIntent) -> bool:
+        other = self._utts.get(other_task) if other_task else None
+        return other is not None and other is not u and other.start_ts > u.start_ts
+
+    def _bump(self, tid: str, u: _UtteranceIntent, full: str, ts: float, final: bool) -> str:
+        self._intents.set(full, ts, tid, final=final)
+        u.has_intent = True
+        u.last_norm = normalize(full)
+        u.seen_words = len(u.last_norm.split())
+        return "bump"
+
+    @staticmethod
+    def _meaningful_change(u: _UtteranceIntent, new: str) -> bool:
+        old = u.last_norm
+        if old == new or old.replace(" ", "") == new.replace(" ", ""):
+            return False
+        ow, nw = old.split(), new.split()
+        if _correction_after(nw, u.seen_words):
+            return True
+        k = 0
+        while k < min(len(ow), len(nw)) and _same_word(ow[k], nw[k]):
+            k += 1
+        if k == len(ow):  # pure extension
+            return False
+        substituted_mid = len(ow) - k == 2 and len(nw) > k + 1 and _same_word(ow[k + 1], nw[k + 1])
+        if len(ow) - k <= 2 and k < len(nw) and not substituted_mid:
+            # only the last word or two changed: the ASR re-hearing what was being said
+            # ("open calc" -> "open calculator", "open node path" -> "open notepad")
+            old_tail = "".join(ow[k:])
+            new_tail = "".join(nw[k:])[:len(old_tail)]
+            if new_tail.startswith(old_tail) or SequenceMatcher(None, old_tail, new_tail).ratio() >= 0.6:
+                return False
+        return True
+
+
+# ---------- loop ----------
+
+@dataclass(frozen=True)
+class ListenConfig:
+    sample_rate: int = 16000
+    block_ms: int = 30
+    silence_end_ms: int = 600  # silence that ends an utterance
+    min_speech_ms: int = 200  # shorter voiced bursts (clicks, bumps) are discarded
+    preroll_ms: int = 300  # audio kept from before speech starts, so the first syllable isn't cut
+    partial_interval_ms: int = 300
+    tail_ms: int = 200  # audio kept after the last voiced block for the final transcript
+    max_utterance_s: float = 15.0
+    continuation_window_s: float = 2.0  # "...and type hello" after a pause this short extends the last command
+
+
+@dataclass(frozen=True)
+class TranscriptEvent:
+    kind: str  # speech_start | partial | speech_end | final | discarded | injected
+    text: str
+    ts: float
+    task_id: str | None
+    version: int
+    revision: int
+    decision: str | None = None  # bump | revise | none | stale
+    delay_ms: float | None = None  # final only: end of speech -> final transcript
+    intent_text: str = ""  # the instruction after this event (may include an earlier utterance)
+
+
+@dataclass
+class _Utterance:
+    task_id: str
+    start_ts: float
+    blocks: list[np.ndarray] = field(default_factory=list)
+    n_samples: int = 0
+    voiced_ms: float = 0.0
+    silence_ms: float = 0.0
+    last_voiced_ts: float = 0.0
+    last_voiced_end: int = 0
+    confirmed: bool = False
+    ended: bool = False
+    had_partial: bool = False
+    next_partial_at: float = 0.0
+    last_partial_end: int = 0  # voiced samples covered by the last partial
+    partial_text: tuple[int, str] | None = None  # (samples covered, text) of the last finished partial
+    partial_task: asyncio.Task | None = None
+
+    def add(self, block: np.ndarray) -> None:
+        self.blocks.append(block)
+        self.n_samples += len(block)
+
+    def audio(self, end: int | None = None) -> np.ndarray:
+        audio = np.concatenate(self.blocks) if self.blocks else np.zeros(0, np.float32)
+        return audio if end is None else audio[:end]
+
+
+class ListenLoop:
+    def __init__(
+        self,
+        intents: IntentState,
+        timer: StageTimer,
+        transcriber: Transcriber | None = None,
+        source: AudioSource | None = None,
+        config: ListenConfig = ListenConfig(),
+        killed: Callable[[], bool] = lambda: False,
+        on_event: Callable[[TranscriptEvent], None] | None = None,
+        clock: Callable[[], float] = time.perf_counter,
+        threaded: bool = True,
+        vad: EnergyVAD | None = None,
+    ) -> None:
+        self._intents = intents
+        self._timer = timer
+        self._stt = transcriber
+        self._source = source
+        self.config = config
+        self._killed = killed
+        self._on_event = on_event or (lambda e: None)
+        self._clock = clock
+        self._threaded = threaded
+        self._vad = vad or EnergyVAD(block_ms=config.block_ms)
+        self._tracker = IntentTracker(intents, config.continuation_window_s)
+        self._ids = itertools.count(1)
+        self._preroll: deque[np.ndarray] = deque(maxlen=max(1, config.preroll_ms // config.block_ms))
+        self._u: _Utterance | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._last_final: asyncio.Task | None = None  # finals run in the background, applied in order
+
+    # ----- text injection (benchmark, no mic) -----
+
+    def inject(self, text: str, task_id: str | None = None, ts: float | None = None) -> Intent:
+        """Feed an exact command as if it had just been spoken and transcribed."""
+        ts = self._clock() if ts is None else ts
+        task_id = task_id or self._new_task_id()
+        for stage in ("speech_start", "speech_end", "stt"):
+            self._timer.mark(task_id, stage, ts=ts)
+        self._tracker.reset()
+        intent = self._intents.set(text, ts, task_id, final=True)
+        self._emit("injected", text, ts, task_id, decision="bump")
+        return intent
+
+    # ----- microphone -----
+
+    async def run(self) -> None:
+        """Consume the audio source until it ends, the kill flag is set or the task is cancelled."""
+        if self._source is None:
+            while not self._killed():
+                await asyncio.sleep(0.02)
+            return
+        if self._stt is None:
+            raise ValueError("a transcriber is required when listening to audio")
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stt") if self._threaded else None
+        try:
+            async with contextlib.aclosing(self._source.blocks()) as blocks:
+                async for block, ts in blocks:
+                    if self._killed():
+                        break
+                    await self._feed(block, ts)
+                    if self._killed():
+                        break
+                else:
+                    if self._u is not None:
+                        await self._end(self._u)
+                    if self._last_final is not None:
+                        await self._last_final
+        finally:
+            if self._last_final is not None and not self._last_final.done():
+                self._last_final.cancel()
+            if self._executor is not None:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+
+    async def _feed(self, block: np.ndarray, ts: float) -> None:
+        cfg = self.config
+        dur_ms = len(block) / cfg.sample_rate * 1000.0
+        speech = self._vad.is_speech(block)
+        u = self._u
+        if u is None:
+            if not speech:
+                self._preroll.append(block)
+                return
+            u = self._u = _Utterance(self._new_task_id(), start_ts=ts - dur_ms / 1000.0)
+            for b in self._preroll:
+                u.add(b)
+            self._preroll.clear()
+            u.next_partial_at = u.start_ts + cfg.partial_interval_ms / 1000.0
+        u.add(block)
+        if speech:
+            u.voiced_ms += dur_ms
+            u.silence_ms = 0.0
+            u.last_voiced_ts, u.last_voiced_end = ts, u.n_samples
+        else:
+            u.silence_ms += dur_ms
+        if not u.confirmed and u.voiced_ms >= cfg.min_speech_ms:
+            u.confirmed = True
+            self._tracker.begin_utterance(u.task_id, u.start_ts)
+            self._timer.mark(u.task_id, "speech_start", ts=u.start_ts)
+            self._emit("speech_start", "", u.start_ts, u.task_id)
+        if u.silence_ms >= cfg.silence_end_ms or ts - u.start_ts >= cfg.max_utterance_s:
+            await self._end(u)
+        elif (u.confirmed and ts >= u.next_partial_at and u.last_voiced_end > u.last_partial_end
+              and (u.partial_task is None or u.partial_task.done())):
+            # only new voiced audio is worth a partial, and never the silence after it
+            u.next_partial_at = ts + cfg.partial_interval_ms / 1000.0
+            u.last_partial_end = u.last_voiced_end
+            audio = u.audio(end=u.last_voiced_end)
+            if self._threaded:
+                u.partial_task = asyncio.create_task(self._partial(u, audio, u.last_partial_end))
+            else:
+                await self._partial(u, audio, u.last_partial_end)
+
+    async def _transcribe(self, audio: np.ndarray) -> str:
+        if self._executor is None:
+            return self._stt.transcribe(audio)
+        return await asyncio.get_running_loop().run_in_executor(self._executor, self._stt.transcribe, audio)
+
+    async def _partial(self, u: _Utterance, audio: np.ndarray, covers: int) -> str:
+        text = await self._transcribe(audio)
+        u.partial_text = (covers, text)
+        if u.ended or not text or is_noise_transcript(text):
+            return text
+        now = self._clock()
+        if not u.had_partial:
+            u.had_partial = True
+            self._timer.mark(u.task_id, "first_partial", ts=now)
+        decision = self._tracker.update(text, now, final=False, task_id=u.task_id)
+        self._emit("partial", text, now, u.task_id, decision=decision)
+        return text
+
+    async def _end(self, u: _Utterance) -> None:
+        u.ended = True
+        self._u = None
+        self._preroll.clear()
+        if not u.confirmed:
+            self._emit("discarded", "", u.last_voiced_ts, None)
+            return
+        self._timer.mark(u.task_id, "speech_end", ts=u.last_voiced_ts)
+        self._tracker.end_utterance(u.last_voiced_ts, task_id=u.task_id)
+        self._emit("speech_end", "", u.last_voiced_ts, u.task_id)
+        if u.last_partial_end == u.last_voiced_end and u.last_partial_end > 0:
+            # the last partial already heard every voiced sample: its text is the final
+            source: asyncio.Task | str | np.ndarray = (
+                u.partial_text[1] if u.partial_text and u.partial_text[0] == u.last_voiced_end else u.partial_task)
+        else:
+            tail = int(self.config.tail_ms * self.config.sample_rate / 1000)
+            source = u.audio(end=u.last_voiced_end + tail)
+        if self._threaded:  # keep reading audio while the final is transcribed
+            self._last_final = asyncio.create_task(self._final(u, source, self._last_final))
+        else:
+            await self._final(u, source, None)
+
+    async def _final(self, u: _Utterance, source, previous: asyncio.Task | None) -> None:
+        if isinstance(source, str):
+            text = source
+        elif isinstance(source, asyncio.Task):
+            text = await source
+        else:
+            text = await self._transcribe(source)
+        if previous is not None:
+            await previous  # apply finals in the order the utterances ended
+        now = self._clock()
+        self._timer.mark(u.task_id, "stt", ts=now)
+        decision = self._tracker.update(text, now, final=True, task_id=u.task_id)
+        self._emit("final", text, now, u.task_id, decision=decision, delay_ms=(now - u.last_voiced_ts) * 1000.0)
+
+    # ----- helpers -----
+
+    def _new_task_id(self) -> str:
+        return f"utt-{next(self._ids):04d}"
+
+    def _emit(self, kind: str, text: str, ts: float, task_id: str | None, **extra) -> None:
+        i = self._intents.current
+        self._on_event(TranscriptEvent(kind, text, ts, task_id, i.version, i.revision, intent_text=i.text, **extra))
