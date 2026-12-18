@@ -83,12 +83,14 @@ Tasks 1–2 were built to a revised brief. Later tasks must use these names inst
 - Listen (Task 5 as built), split across `audio.py`, `vad.py`, `stt.py` and `listen.py`:
   - **Audio:** `MicSource(device, 16000, 30 ms)` records at 16 kHz, or at the device's own rate with resampling. `list_input_devices()` and `resolve_device(index | name part)` pick the mic.
   - **VAD:** `EnergyVAD` uses an adaptive noise floor.
-  - **STT:** `WhisperTranscriber("base.en", cpu, int8)`.
+  - **STT:** `WhisperTranscriber("base.en", cpu, int8, vocabulary=DEFAULT_VOCABULARY, hint="prompt")` warms up on construction and decodes with beam_size=1 and condition_on_previous_text=False. The vocabulary (app names and action words) goes in as `initial_prompt`; `hint="hotwords"` exists but made tiny.en hallucinate "click, click, click" on noise, so a transcript of one word repeated 3+ times counts as noise.
   - **Loop:** `ListenLoop(intents, timer, transcriber, source, ListenConfig, killed, on_event)`. `run()` reads the mic, and `inject(text, task_id)` is text injection for the benchmark.
   - **IntentState:** now has `revise()`, which updates the text without a version bump, and `Intent` gained `task_id`, `revision` and `final`. `wait_update(version, revision)` wakes on revisions as well.
   - **IntentTracker:** the first transcript of an utterance bumps the version. Growing partials and ASR wobble only revise. A correction ("... no, Calculator"), even after a pause, or replaced content bumps again. A late final from an older utterance never overwrites a newer intent.
-  - **Stages:** `speech_start`, `first_partial`, `speech_end`, `stt` (the final transcript).
-  - **Measured end of speech → final:** about 0.7–1.1 s with `tiny.en` and about 1.2–2.3 s with `base.en`; 600 ms of that is silence detection. A full sub-1 s path therefore has to act on partials (the first-partial bump), not wait for the final.
+  - **Stages:** `speech_start`, `first_partial`, `stable_partial`, `speech_end`, `stt` (the final transcript).
+  - **Timing defaults:** the end of speech is 300 ms of silence (`silence_end_ms`). After a 90 ms pause (`pause_ms`) everything said so far is transcribed at once, and that result becomes the final if the silence holds. At most two transcriptions are outstanding.
+  - **Stable partial:** `Intent.stable` is set via `IntentState.mark_stable(version)` when the same partial text repeats for `stable_ms` (250) or holds through 250 ms of silence, and never for text ending in "and", "then", "no" or another correction word. The infer loop can start on `stable` (wake with `wait_update`) instead of waiting for `final`.
+  - **Measured end of speech → final** (synthetic speech, this CPU): about 0.6–1.2 s with `tiny.en` and 0.9–1.5 s with `base.en`. One whisper call costs about 300 ms (tiny.en) or 650 ms (base.en) whatever the length, because whisper pads input to 30 s, and two at once take about 1.6× as long. With a 300 ms end-of-speech the stable partial arrives about when the final does; it gains 0.2–0.5 s with a longer `silence_end_ms`.
 
 ---
 

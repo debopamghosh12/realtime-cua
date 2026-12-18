@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Callable
 
 # stt = final transcript ready
-STAGES = ("speech_start", "first_partial", "speech_end", "capture", "stt", "infer_start",
-          "first_token", "action_ready", "executed")
+STAGES = ("speech_start", "first_partial", "stable_partial", "speech_end", "capture", "stt",
+          "infer_start", "first_token", "action_ready", "executed")
 
 CSV_COLUMNS = ["task_id", "stage", "seq", "ts", "rel_ms"]
 

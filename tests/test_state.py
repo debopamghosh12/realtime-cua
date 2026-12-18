@@ -239,3 +239,42 @@ async def test_wait_update_times_out_with_none():
     s = IntentState()
     s.set("x")
     assert await s.wait_update(since_version=1, since_revision=0, timeout=0.02) is None
+
+
+# ---------- stable partials ----------
+
+def test_mark_stable_keeps_text_and_version_and_wakes_update_waiters():
+    s = IntentState()
+    s.set("open notepad", task_id="u1")
+    i = s.mark_stable(version=1)
+    assert (i.version, i.revision, i.text, i.stable, i.final) == (1, 1, "open notepad", True, False)
+
+
+def test_mark_stable_ignores_an_older_version():
+    s = IntentState()
+    s.set("a")
+    s.set("b")
+    assert s.mark_stable(version=1) is None and not s.current.stable
+
+
+def test_revise_with_new_text_clears_stable():
+    s = IntentState()
+    s.set("open")
+    s.mark_stable(version=1)
+    assert s.revise("open notepad").stable is False
+
+
+def test_final_intents_are_stable():
+    s = IntentState()
+    assert s.set("stop", final=True).stable
+    s.set("open")
+    assert s.revise("open notepad", final=True).stable
+
+
+async def test_wait_update_wakes_on_stable():
+    s = IntentState()
+    s.set("open notepad")
+    waiter = asyncio.create_task(s.wait_update(since_version=1, since_revision=0))
+    await asyncio.sleep(0.01)
+    s.mark_stable(version=1)
+    assert (await asyncio.wait_for(waiter, 0.1)).stable

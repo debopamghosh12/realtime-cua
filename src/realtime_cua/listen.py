@@ -45,6 +45,16 @@ def _same_word(a: str, b: str) -> bool:
     return a == b or SequenceMatcher(None, a, b).ratio() >= 0.8
 
 
+def _unfinished(text: str) -> bool:
+    """True if the command ends with a word that announces more ("and", "then", "no", "i mean")."""
+    words = normalize(text).split()
+    if not words:
+        return True
+    if words[-1] in CONTINUATION_WORDS:
+        return True
+    return any(words[-len(m):] == m for m in CORRECTION_MARKERS)
+
+
 def _correction_after(words: list[str], seen: int) -> bool:
     """A correction marker followed by at least one word, where that word is new since ``seen`` words."""
     for i in range(len(words)):
@@ -59,6 +69,7 @@ def _correction_after(words: list[str], seen: int) -> bool:
 class _UtteranceIntent:
     start_ts: float
     prev_task: str | None  # the utterance just before, if this one started soon enough to extend it
+    joined: bool = False  # the pause was so short that this is the same sentence
     has_intent: bool = False
     prefix: str = ""
     last_norm: str = ""
@@ -73,9 +84,11 @@ class IntentTracker:
     transcript never overwrites an intent that a newer utterance already set.
     """
 
-    def __init__(self, intents: IntentState, continuation_window_s: float = 2.0, keep: int = 8) -> None:
+    def __init__(self, intents: IntentState, continuation_window_s: float = 2.0, join_gap_s: float = 0.7,
+                 keep: int = 8) -> None:
         self._intents = intents
         self._window = continuation_window_s
+        self._join_gap = join_gap_s
         self._keep = keep
         self._utts: dict[str, _UtteranceIntent] = {}
         self._latest: str | None = None
@@ -83,8 +96,10 @@ class IntentTracker:
 
     def begin_utterance(self, task_id: str, start_ts: float) -> None:
         prev = self._last_end
-        follows = prev is not None and start_ts - prev[1] <= self._window
-        self._utts[task_id] = _UtteranceIntent(start_ts, prev[0] if follows else None)
+        gap = None if prev is None else start_ts - prev[1]
+        follows = gap is not None and gap <= self._window
+        joined = gap is not None and gap <= self._join_gap
+        self._utts[task_id] = _UtteranceIntent(start_ts, prev[0] if follows else None, joined)
         self._latest = task_id
         while len(self._utts) > self._keep:
             self._utts.pop(next(iter(self._utts)))
@@ -112,10 +127,12 @@ class IntentTracker:
         if not u.has_intent:
             words = normalize(text).split()
             starter = words[0] in CONTINUATION_WORDS or any(words[:len(m)] == m for m in CORRECTION_MARKERS)
-            if starter and u.prev_task is not None and current.task_id == u.prev_task:
+            if (starter or u.joined) and u.prev_task is not None and current.task_id == u.prev_task:
                 u.prefix = current.text.strip() + " "
             return self._bump(tid, u, u.prefix + text.strip(), ts, final)
         full = u.prefix + text.strip()
+        if full == current.text and not final:
+            return "none"  # nothing new (and keeps a stable mark in place)
         if self._meaningful_change(u, normalize(full)):
             return self._bump(tid, u, full, ts, final)
         self._intents.revise(full, ts, final=final)
@@ -163,13 +180,16 @@ class IntentTracker:
 class ListenConfig:
     sample_rate: int = 16000
     block_ms: int = 30
-    silence_end_ms: int = 600  # silence that ends an utterance
+    silence_end_ms: int = 300  # silence that ends an utterance
     min_speech_ms: int = 200  # shorter voiced bursts (clicks, bumps) are discarded
     preroll_ms: int = 300  # audio kept from before speech starts, so the first syllable isn't cut
     partial_interval_ms: int = 300
     tail_ms: int = 200  # audio kept after the last voiced block for the final transcript
     max_utterance_s: float = 15.0
     continuation_window_s: float = 2.0  # "...and type hello" after a pause this short extends the last command
+    join_gap_ms: int = 700  # an utterance starting this soon after the last one continues the same sentence
+    pause_ms: int = 90  # silence this long starts transcribing everything said so far
+    stable_ms: int = 250  # partial text unchanged this long (or this much silence after it) = stable
 
 
 @dataclass(frozen=True)
@@ -201,6 +221,10 @@ class _Utterance:
     next_partial_at: float = 0.0
     last_partial_end: int = 0  # voiced samples covered by the last partial
     partial_text: tuple[int, str] | None = None  # (samples covered, text) of the last finished partial
+    applied_cover: int = -1  # samples covered by the latest partial applied to the intent
+    stable_norm: str = ""  # normalized text of the latest partial, and when it first appeared
+    stable_since: float = 0.0
+    stable_marked: bool = False
     partial_task: asyncio.Task | None = None
 
     def add(self, block: np.ndarray) -> None:
@@ -236,11 +260,12 @@ class ListenLoop:
         self._clock = clock
         self._threaded = threaded
         self._vad = vad or EnergyVAD(block_ms=config.block_ms)
-        self._tracker = IntentTracker(intents, config.continuation_window_s)
+        self._tracker = IntentTracker(intents, config.continuation_window_s, config.join_gap_ms / 1000.0)
         self._ids = itertools.count(1)
         self._preroll: deque[np.ndarray] = deque(maxlen=max(1, config.preroll_ms // config.block_ms))
         self._u: _Utterance | None = None
         self._executor: ThreadPoolExecutor | None = None
+        self._outstanding = 0  # transcriptions submitted and not finished (at most 2: one per worker)
         self._last_final: asyncio.Task | None = None  # finals run in the background, applied in order
 
     # ----- text injection (benchmark, no mic) -----
@@ -307,6 +332,10 @@ class ListenLoop:
             u.last_voiced_ts, u.last_voiced_end = ts, u.n_samples
         else:
             u.silence_ms += dur_ms
+            covered = u.partial_text is not None and u.partial_text[0] == u.last_voiced_end
+            if (u.confirmed and not u.stable_marked and covered and u.silence_ms >= cfg.stable_ms
+                    and not is_noise_transcript(u.partial_text[1])):
+                self._mark_stable(u, self._clock(), u.partial_text[1])  # the speaker paused after it
         if not u.confirmed and u.voiced_ms >= cfg.min_speech_ms:
             u.confirmed = True
             self._tracker.begin_utterance(u.task_id, u.start_ts)
@@ -314,12 +343,19 @@ class ListenLoop:
             self._emit("speech_start", "", u.start_ts, u.task_id)
         if u.silence_ms >= cfg.silence_end_ms or ts - u.start_ts >= cfg.max_utterance_s:
             await self._end(u)
-        elif (u.confirmed and ts >= u.next_partial_at and u.last_voiced_end > u.last_partial_end
-              and (u.partial_task is None or u.partial_task.done())):
-            # only new voiced audio is worth a partial, and never the silence after it
+            return
+        if not u.confirmed or u.last_voiced_end <= u.last_partial_end:
+            return  # only new voiced audio is worth a transcription, never the silence after it
+        idle = u.partial_task is None or u.partial_task.done()
+        # A pause may be the end: transcribe everything said so far right away, while the
+        # silence is being confirmed, so that result can become the stable partial and the final.
+        paused = u.silence_ms >= cfg.pause_ms  # may overlap one partial that is still running
+        due = ts >= u.next_partial_at and idle
+        if self._outstanding < 2 and (paused or due):
             u.next_partial_at = ts + cfg.partial_interval_ms / 1000.0
             u.last_partial_end = u.last_voiced_end
-            audio = u.audio(end=u.last_voiced_end)
+            tail = int(cfg.tail_ms * cfg.sample_rate / 1000) if paused else 0
+            audio = u.audio(end=min(u.n_samples, u.last_voiced_end + tail))
             if self._threaded:
                 u.partial_task = asyncio.create_task(self._partial(u, audio, u.last_partial_end))
             else:
@@ -328,10 +364,17 @@ class ListenLoop:
     async def _transcribe(self, audio: np.ndarray) -> str:
         if self._executor is None:
             return self._stt.transcribe(audio)
-        return await asyncio.get_running_loop().run_in_executor(self._executor, self._stt.transcribe, audio)
+        self._outstanding += 1
+        try:
+            return await asyncio.get_running_loop().run_in_executor(self._executor, self._stt.transcribe, audio)
+        finally:
+            self._outstanding -= 1
 
     async def _partial(self, u: _Utterance, audio: np.ndarray, covers: int) -> str:
         text = await self._transcribe(audio)
+        if covers < u.applied_cover:
+            return text  # an older partial finished after a newer one: drop it
+        u.applied_cover = covers
         u.partial_text = (covers, text)
         if u.ended or not text or is_noise_transcript(text):
             return text
@@ -341,7 +384,22 @@ class ListenLoop:
             self._timer.mark(u.task_id, "first_partial", ts=now)
         decision = self._tracker.update(text, now, final=False, task_id=u.task_id)
         self._emit("partial", text, now, u.task_id, decision=decision)
+        norm = normalize(text)
+        if norm != u.stable_norm:
+            u.stable_norm, u.stable_since, u.stable_marked = norm, now, False
+        elif not u.stable_marked and now - u.stable_since >= self.config.stable_ms / 1000.0:
+            self._mark_stable(u, now, text)  # the same words held while more audio came in
         return text
+
+    def _mark_stable(self, u: _Utterance, now: float, text: str) -> None:
+        current = self._intents.current
+        if _unfinished(current.text):
+            return  # "... no", "... and": the speaker is mid-correction or mid-sentence
+        if current.task_id != u.task_id or self._intents.mark_stable(current.version) is None:
+            return  # a newer utterance owns the intent
+        u.stable_marked = True
+        self._timer.mark(u.task_id, "stable_partial", ts=now)
+        self._emit("stable", text, now, u.task_id)
 
     async def _end(self, u: _Utterance) -> None:
         u.ended = True

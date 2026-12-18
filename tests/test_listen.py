@@ -210,14 +210,14 @@ async def test_final_audio_excludes_trailing_silence():
     no_partials = ListenConfig(partial_interval_ms=60_000)
     loop, _, _, _ = make_loop(np.concatenate([quiet(1.0), voice(1.0), quiet(2.0)]), stt, config=no_partials)
     await loop.run()
-    assert stt.lengths[-1] == pytest.approx(0.3 + 1.0 + 0.2, abs=0.07)  # preroll + speech + tail
+    assert 0.3 + 1.0 <= stt.lengths[-1] <= 0.3 + 1.0 + 0.2 + 0.04  # preroll + speech + at most the tail
 
 
 async def test_partials_never_include_trailing_silence():
     stt = FakeTranscriber([(0.0, "open notepad")])
     loop, _, _, _ = make_loop(np.concatenate([quiet(1.0), voice(1.0), quiet(2.0)]), stt)
     await loop.run()
-    assert stt.lengths and max(stt.lengths) <= 0.3 + 1.0 + 0.04  # preroll + speech, never the silence
+    assert stt.lengths and max(stt.lengths) <= 0.3 + 1.0 + 0.2 + 0.04  # never more silence than the tail
 
 
 async def test_spoken_correction_bumps_intent_version():
@@ -256,7 +256,7 @@ async def test_source_ending_mid_speech_flushes_final():
 
 
 async def test_threaded_partials_do_not_block_audio_and_final_wins():
-    stt = FakeTranscriber([(0.0, "open"), (1.65, "Open Notepad.")], delay=0.05)
+    stt = FakeTranscriber([(0.0, "open"), (1.45, "Open Notepad.")], delay=0.05)  # 1.45 s = all of the speech
     loop, intents, _, events = make_loop(np.concatenate([quiet(0.5), voice(1.2), quiet(1.0)]), stt, threaded=True)
     await loop.run()
     assert intents.current.text == "Open Notepad." and intents.current.final
@@ -388,7 +388,7 @@ async def test_final_reuses_last_partial_when_it_covered_all_speech():
     final = next(e for e in events if e.kind == "final")
     partial_calls = sum(1 for e in events if e.kind == "partial")
     assert len(stt.lengths) == partial_calls  # no extra transcription for the final
-    assert final.text == "open notepad" and final.delay_ms == pytest.approx(600, abs=40)
+    assert final.text == "open notepad" and final.delay_ms == pytest.approx(300, abs=40)  # default silence
 
 
 async def test_final_transcribes_when_speech_continued_after_the_last_partial():
@@ -433,3 +433,202 @@ async def test_events_carry_the_intent_text_after_a_correction_across_a_pause():
 def test_short_opposite_words_still_bump(tracker, before, after):
     t, _ = tracker
     assert feed(t, before, after) == ["bump", "bump"]
+
+
+# ---------- latency: shorter end-of-speech silence and stable partials ----------
+
+def test_latency_defaults():
+    c = ListenConfig()
+    assert (c.silence_end_ms, c.stable_ms) == (300, 250)
+
+
+async def test_default_silence_ends_speech_after_300_ms():
+    stt = FakeTranscriber([(0.0, "open notepad")])
+    loop, _, _, events = make_loop(np.concatenate([quiet(0.5), voice(1.0), quiet(1.0)]), stt,
+                                   config=ListenConfig(partial_interval_ms=60_000))
+    await loop.run()
+    final = next(e for e in events if e.kind == "final")
+    assert final.delay_ms == pytest.approx(300, abs=40)
+
+
+async def test_repeated_partial_text_is_marked_stable_before_the_final():
+    stt = FakeTranscriber([(0.0, "open notepad")])  # every partial says the same
+    loop, intents, timer, events = make_loop(np.concatenate([quiet(0.5), voice(1.5), quiet(1.0)]), stt)
+    seen_stable_before_end = []
+    loop._on_event = lambda e: (events.append(e), seen_stable_before_end.append(intents.current.stable)
+                                if e.kind == "speech_end" else None)
+    await loop.run()
+    kinds = [e.kind for e in events]
+    assert "stable" in kinds and kinds.index("stable") < kinds.index("speech_end")
+    assert seen_stable_before_end == [True]
+    task = intents.current.task_id
+    assert timer.first(task, "first_partial").ts < timer.first(task, "stable_partial").ts < timer.first(task, "stt").ts
+
+
+async def test_changing_partials_are_not_stable():
+    calls = {"n": 0}
+
+    class Growing:
+        def transcribe(self, audio):
+            calls["n"] += 1
+            return " ".join(["word"] + [f"w{i}" for i in range(calls["n"])])
+
+    config = ListenConfig(silence_end_ms=600, stable_ms=250, partial_interval_ms=300)
+    src = ArraySource(np.concatenate([quiet(0.5), voice(1.5)]), RATE, 30)  # source ends while still speaking
+    intents, timer, events = IntentState(), StageTimer(), []
+    loop = ListenLoop(intents, timer, Growing(), src, config, on_event=events.append, clock=lambda: src.now,
+                      threaded=False)
+    await loop.run()
+    assert "stable" not in [e.kind for e in events if e.kind != "final"]
+
+
+async def test_pause_after_a_covering_partial_marks_stable_before_end_of_speech():
+    stt = FakeTranscriber([(0.0, "open notepad")])
+    config = ListenConfig(silence_end_ms=600, stable_ms=250, partial_interval_ms=30)
+    loop, intents, timer, events = make_loop(np.concatenate([quiet(0.5), voice(0.4), quiet(1.0)]), stt,
+                                             config=config)
+    await loop.run()
+    task = intents.current.task_id
+    stable = timer.first(task, "stable_partial").ts
+    end = timer.first(task, "speech_end").ts
+    assert stable - end == pytest.approx(0.25, abs=0.04)  # 250 ms of silence, not the full 600 ms
+
+
+async def test_stable_ms_is_configurable():
+    stt = FakeTranscriber([(0.0, "open notepad")])
+    config = ListenConfig(silence_end_ms=600, stable_ms=10_000, partial_interval_ms=300)
+    loop, _, _, events = make_loop(np.concatenate([quiet(0.5), voice(1.5), quiet(1.0)]), stt, config=config)
+    await loop.run()
+    assert "stable" not in [e.kind for e in events]
+
+
+# ---------- only the current utterance is transcribed ----------
+
+async def test_second_utterance_audio_excludes_the_first():
+    stt = FakeTranscriber([(0.0, "scroll down")])
+    audio = np.concatenate([quiet(0.5), voice(1.5), quiet(3.0), voice(0.5), quiet(1.0)])
+    loop, _, _, events = make_loop(audio, stt)
+    n_before = {"n": None}
+    loop._on_event = lambda e: (events.append(e),
+                                n_before.update(n=len(stt.lengths)) if e.kind == "speech_start" and e.task_id == "utt-0002" else None)
+    await loop.run()
+    second = stt.lengths[n_before["n"]:]
+    assert second and max(second) <= 0.3 + 0.5 + 0.2 + 0.04
+
+
+# ---------- short pauses inside one command ----------
+
+def test_short_gap_joins_the_next_utterance_to_the_previous(tracker):
+    t, intents = tracker
+    feed(t, final_text="Click the")
+    t.end_utterance(end_ts=1.0)
+    t.begin_utterance("utt-2", start_ts=1.4)  # 400 ms pause: still the same sentence
+    assert feed(t, "submit button") == ["bump"]
+    assert intents.current.text == "Click the submit button"
+
+
+def test_longer_gap_without_a_continuation_word_is_a_new_command(tracker):
+    t, intents = tracker
+    feed(t, final_text="Scroll down")
+    t.end_utterance(end_ts=1.0)
+    t.begin_utterance("utt-2", start_ts=2.0)
+    feed(t, "scroll down")
+    assert intents.current.text == "scroll down"
+
+
+# ---------- transcribe at the pause, while waiting to confirm the end ----------
+
+async def test_transcription_starts_as_soon_as_speech_pauses():
+    audio = np.concatenate([quiet(0.5), voice(1.0), quiet(1.0)])
+    src = ArraySource(audio, RATE, 30)
+    calls = []
+
+    class Recording:
+        def transcribe(self, a):
+            calls.append((src.now, len(a) / RATE))
+            return "open notepad"
+
+    intents, timer, events = IntentState(), StageTimer(), []
+    loop = ListenLoop(intents, timer, Recording(), src, ListenConfig(partial_interval_ms=60_000),
+                      on_event=events.append, clock=lambda: src.now, threaded=False)
+    await loop.run()
+    end = timer.first(intents.current.task_id, "speech_end").ts
+    assert len(calls) == 1  # the pause transcription became the final
+    assert calls[0][0] - end <= 0.09 + 0.031  # started after a 90 ms pause, not after the full 300 ms
+    final = next(e for e in events if e.kind == "final")
+    assert final.text == "open notepad" and final.delay_ms == pytest.approx(300, abs=40)
+
+
+async def test_pause_transcription_runs_even_while_an_older_partial_is_in_flight():
+    audio = np.concatenate([quiet(0.5), voice(0.6), quiet(1.0)])
+    src = ArraySource(audio, RATE, 30, pace_s=0.03)
+    n = {"calls": 0, "second_at": None}
+
+    class SlowFirst:
+        def transcribe(self, a):
+            n["calls"] += 1
+            if n["calls"] == 2:
+                n["second_at"] = src.now
+            if n["calls"] == 1:
+                time.sleep(0.6)  # mid-speech partial, finishes after the pause transcription
+                return "open"
+            return "open notepad"
+
+    intents, timer, events = IntentState(), StageTimer(), []
+    loop = ListenLoop(intents, timer, SlowFirst(), src, ListenConfig(partial_interval_ms=300),
+                      on_event=events.append, clock=lambda: src.now, threaded=True)
+    await loop.run()
+    partials = [e.text for e in events if e.kind == "partial"]
+    assert partials[-1] == "open notepad" and "open" not in partials[partials.index("open notepad"):]
+    final = next(e for e in events if e.kind == "final")
+    assert final.text == "open notepad" and intents.current.text == "open notepad"
+    assert n["calls"] == 2  # no third transcription for the final
+    end = timer.first(intents.current.task_id, "speech_end").ts
+    assert n["second_at"] - end <= 0.1  # started at the pause, not after the slow partial or the 300 ms
+
+
+def test_pause_default():
+    assert ListenConfig().pause_ms == 90
+
+
+async def test_short_gaps_between_words_do_not_start_transcriptions():
+    stt = FakeTranscriber([(0.0, "open notepad")])
+    audio = np.concatenate([quiet(0.5), voice(0.3), quiet(0.06), voice(0.3), quiet(0.06), voice(0.3), quiet(1.0)])
+    loop, _, _, events = make_loop(audio, stt, config=ListenConfig(partial_interval_ms=60_000))
+    await loop.run()
+    assert len(stt.lengths) == 1 and events[-1].kind == "final"
+
+
+async def test_never_more_than_two_transcriptions_outstanding():
+    class Slow:
+        def transcribe(self, a):
+            time.sleep(0.6)
+            return "scroll down"
+
+    state = {"now": 0, "max": 0}
+
+    class Counting(ListenLoop):
+        async def _transcribe(self, audio):  # submitted -> finished, including time queued
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+            try:
+                return await super()._transcribe(audio)
+            finally:
+                state["now"] -= 1
+
+    chunks = [quiet(0.5)] + [x for _ in range(8) for x in (voice(0.2), quiet(0.12))] + [quiet(1.0)]
+    src = ArraySource(np.concatenate(chunks), RATE, 30, pace_s=0.03)
+    loop = Counting(IntentState(), StageTimer(), Slow(), src, ListenConfig(partial_interval_ms=100),
+                    clock=lambda: src.now, threaded=True)
+    await loop.run()
+    assert state["max"] <= 2  # nothing queues behind the two workers
+
+
+@pytest.mark.parametrize("text", ["Open Notepad. No.", "open chrome and", "click submit, then", "open notepad, actually"])
+async def test_unfinished_command_is_never_stable(text):
+    stt = FakeTranscriber([(0.0, text)])
+    loop, intents, _, events = make_loop(np.concatenate([quiet(0.5), voice(1.5), quiet(1.0)]), stt,
+                                         config=ListenConfig(silence_end_ms=700))
+    await loop.run()
+    assert "stable" not in [e.kind for e in events]
+    assert events[-1].kind == "final" and intents.current.stable  # the final itself is still stable

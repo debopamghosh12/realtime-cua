@@ -92,6 +92,7 @@ class Intent:
     task_id: str | None = None
     revision: int = 0  # text refinements (partial transcripts) within one version
     final: bool = False  # True once the transcript for this instruction is final
+    stable: bool = False  # text unlikely to change any more (stable partial, or final)
 
 
 class IntentState:
@@ -111,13 +112,29 @@ class IntentState:
         return self._intent
 
     def set(self, text: str, ts: float | None = None, task_id: str | None = None, final: bool = False) -> Intent:
-        self._intent = Intent(self._intent.version + 1, text, self._clock() if ts is None else ts, task_id, 0, final)
+        self._intent = Intent(self._intent.version + 1, text, self._clock() if ts is None else ts, task_id, 0,
+                              final, stable=final)
         self._notifier.notify()
         return self._intent
 
     def revise(self, text: str, ts: float | None = None, final: bool = False) -> Intent:
+        """New text for the current intent; it stays stable only if the text did not change."""
         i = self._intent
-        self._intent = Intent(i.version, text, self._clock() if ts is None else ts, i.task_id, i.revision + 1, final)
+        stable = final or (i.stable and text == i.text)
+        self._intent = Intent(i.version, text, self._clock() if ts is None else ts, i.task_id, i.revision + 1,
+                              final, stable)
+        self._notifier.notify()
+        return self._intent
+
+    def mark_stable(self, version: int) -> Intent | None:
+        """Flag the current intent's text as stable, so work can start before the final transcript.
+
+        Returns None (and changes nothing) if ``version`` is no longer current.
+        """
+        i = self._intent
+        if i.version != version:
+            return None
+        self._intent = Intent(i.version, i.text, i.ts, i.task_id, i.revision + 1, i.final, True)
         self._notifier.notify()
         return self._intent
 

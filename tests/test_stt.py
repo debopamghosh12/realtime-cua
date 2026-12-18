@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from realtime_cua.stt import WhisperTranscriber, is_noise_transcript, normalize
+from realtime_cua.stt import DEFAULT_VOCABULARY, WhisperTranscriber, is_noise_transcript, normalize
 
 
 def test_normalize_lowercases_strips_punctuation_and_brackets():
@@ -53,5 +53,86 @@ def test_whisper_transcriber_loads_cpu_int8_and_joins_segments():
 
 def test_whisper_transcriber_skips_empty_audio():
     model = FakeModel()
-    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: model)
+    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: model, warmup=False)
     assert t.transcribe(np.zeros(0, np.float32)) == "" and model.calls == []
+
+
+# ---------- latency: warm-up and decoding options ----------
+
+def test_warms_up_at_startup_with_one_second_of_silence():
+    model = FakeModel()
+    WhisperTranscriber("base.en", model_factory=lambda *a, **k: model)
+    assert len(model.calls) == 1
+    audio, _ = model.calls[0]
+    assert len(audio) == 16000 and not audio.any()
+
+
+def test_warmup_can_be_skipped():
+    model = FakeModel()
+    WhisperTranscriber("base.en", model_factory=lambda *a, **k: model, warmup=False)
+    assert model.calls == []
+
+
+def test_fast_decoding_options_on_every_call():
+    model = FakeModel()
+    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: model, warmup=False)
+    t.transcribe(np.ones(8000, np.float32))
+    kwargs = model.calls[0][1]
+    assert kwargs["beam_size"] == 1 and kwargs["condition_on_previous_text"] is False
+    assert kwargs["without_timestamps"] is True and kwargs["vad_filter"] is False
+
+
+# ---------- accuracy: vocabulary hint ----------
+
+def test_default_vocabulary_has_the_requested_words():
+    for word in ["Notepad", "Calculator", "Chrome", "Settings", "File Explorer", "click", "double click",
+                 "type", "scroll", "open", "close", "button", "tab"]:
+        assert word in DEFAULT_VOCABULARY
+
+
+def test_default_hint_is_an_initial_prompt_with_the_vocabulary():
+    model = FakeModel()
+    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: model, warmup=False)
+    t.transcribe(np.ones(8000, np.float32))
+    kwargs = model.calls[0][1]
+    assert all(w in kwargs["initial_prompt"] for w in DEFAULT_VOCABULARY)
+    assert kwargs.get("hotwords") is None
+
+
+def test_hotwords_hint_mode():
+    model = FakeModel()
+    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: model, warmup=False,
+                           vocabulary=("Notepad", "Paint"), hint="hotwords")
+    t.transcribe(np.ones(8000, np.float32))
+    kwargs = model.calls[0][1]
+    assert kwargs["hotwords"] == "Notepad, Paint" and kwargs.get("initial_prompt") is None
+
+
+def test_no_hint_mode():
+    model = FakeModel()
+    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: model, warmup=False, hint="none")
+    t.transcribe(np.ones(8000, np.float32))
+    kwargs = model.calls[0][1]
+    assert kwargs.get("initial_prompt") is None and kwargs.get("hotwords") is None
+
+
+def test_unknown_hint_mode_rejected():
+    with pytest.raises(ValueError):
+        WhisperTranscriber("base.en", model_factory=lambda *a, **k: FakeModel(), warmup=False, hint="magic")
+
+
+def test_custom_vocabulary_replaces_default():
+    model = FakeModel()
+    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: model, warmup=False, vocabulary=("Blender",))
+    t.transcribe(np.ones(8000, np.float32))
+    assert "Blender" in model.calls[0][1]["initial_prompt"] and "Notepad" not in model.calls[0][1]["initial_prompt"]
+
+
+@pytest.mark.parametrize("text", ["click, click, click,", "Click click click click.", "scroll scroll scroll"])
+def test_hint_word_repeated_is_noise(text):
+    assert is_noise_transcript(text)
+
+
+@pytest.mark.parametrize("text", ["click click", "double click the tab", "scroll down scroll down"])
+def test_repetition_rule_keeps_real_commands(text):
+    assert not is_noise_transcript(text)

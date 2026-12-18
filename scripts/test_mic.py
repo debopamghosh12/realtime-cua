@@ -9,6 +9,7 @@ the final transcript. Press Esc (or Ctrl+C) to stop.
     python scripts/test_mic.py --device "Microphone Array" --model small.en
     python scripts/test_mic.py --wav command.wav  # replay a 16-bit WAV in real time
     python scripts/test_mic.py --text "open notepad"   # text injection, no mic
+    python scripts/test_mic.py --silence-ms 400 --stable-ms 300 --vocab "Notepad, Paint"
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from realtime_cua.audio import ArraySource, MicSource, list_input_devices, load_
 from realtime_cua.listen import ListenConfig, ListenLoop, TranscriptEvent
 from realtime_cua.safety import KillSwitch
 from realtime_cua.state import IntentState
-from realtime_cua.stt import WhisperTranscriber
+from realtime_cua.stt import DEFAULT_VOCABULARY, HINT_MODES, WhisperTranscriber
 from realtime_cua.timing import StageTimer
 
 T0 = time.perf_counter()
@@ -38,43 +39,72 @@ def instruction(e: TranscriptEvent) -> str:
     return f"  -> instruction: {e.intent_text!r}" if e.intent_text and e.intent_text != e.text else ""
 
 
-def print_event(e: TranscriptEvent, silence_end_ms: int) -> None:
+def say(line: str) -> None:
+    print(line, flush=True)
+
+
+def format_event(e: TranscriptEvent, silence_end_ms: int) -> str | None:
     version = f"v{e.version}.{e.revision}"
     if e.kind == "speech_start":
-        print(f"{stamp(e.ts)} speech started ({e.task_id})", flush=True)
-    elif e.kind == "speech_end":
-        print(f"{stamp(e.ts)} speech ended", flush=True)
-    elif e.kind == "discarded":
-        print(f"{stamp(e.ts)} (noise ignored)", flush=True)
-    elif e.kind == "partial":
-        print(f"{stamp(e.ts)}   partial {version:<6} {e.decision:<6} {e.text!r}{instruction(e)}", flush=True)
-    elif e.kind in ("final", "injected"):
+        return f"{stamp(e.ts)} speech started ({e.task_id})"
+    if e.kind == "speech_end":
+        return f"{stamp(e.ts)} speech ended"
+    if e.kind == "discarded":
+        return f"{stamp(e.ts)} (noise ignored)"
+    if e.kind == "partial":
+        return f"{stamp(e.ts)}   partial {version:<6} {e.decision:<6} {e.text!r}{instruction(e)}"
+    if e.kind == "stable":
+        return f"{stamp(e.ts)}   STABLE  {version:<6}        {e.intent_text!r}  (inference may start now)"
+    if e.kind in ("final", "injected"):
         line = f"{stamp(e.ts)} FINAL   {version:<6} {e.decision:<6} {e.text!r}{instruction(e)}"
         if e.delay_ms is not None:
             stt_ms = max(0.0, e.delay_ms - silence_end_ms)
             line += (f"\n           end of speech -> final: {e.delay_ms:.0f} ms "
                      f"({silence_end_ms} ms silence to detect the end + {stt_ms:.0f} ms transcription)")
-        print(line, flush=True)
+        return line
+    return None
 
 
-async def main(args: argparse.Namespace) -> int:
-    config = ListenConfig(silence_end_ms=args.silence_ms)
+def vocabulary(args: argparse.Namespace) -> tuple[str, ...]:
+    if args.vocab is None:
+        return DEFAULT_VOCABULARY
+    return tuple(w.strip() for w in args.vocab.split(",") if w.strip())
+
+
+async def run_session(args: argparse.Namespace, stt, source, out=say, killed=None, clock=time.perf_counter
+                      ) -> IntentState:
+    """Run one listen session and print its events; ``stt``/``source`` may be fakes."""
+    config = ListenConfig(silence_end_ms=args.silence_ms, stable_ms=args.stable_ms)
     intents, timer = IntentState(), StageTimer()
 
     def on_event(e: TranscriptEvent) -> None:
-        print_event(e, config.silence_end_ms)
+        line = format_event(e, config.silence_end_ms)
+        if line:
+            out(line)
 
     if args.text:
-        ListenLoop(intents, timer, on_event=on_event).inject(args.text)
-        return 0
+        ListenLoop(intents, timer, on_event=on_event, clock=clock).inject(args.text)
+        return intents
+    loop = ListenLoop(intents, timer, stt, source, config, killed=killed or (lambda: False), on_event=on_event,
+                      clock=clock)
+    try:
+        await asyncio.wait_for(loop.run(), timeout=args.seconds)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        pass
+    return intents
 
+
+async def main(args: argparse.Namespace) -> int:
+    if args.text:
+        await run_session(args, None, None)
+        return 0
+    config = ListenConfig()
     ks = KillSwitch()
     ks.arm(spare={asyncio.current_task()})
-    print(f"Loading faster-whisper {args.model} (CPU, int8)...", flush=True)
+    say(f"Loading faster-whisper {args.model} (CPU, int8, vocabulary hint: {args.hint}) and warming up...")
     t = time.perf_counter()
-    stt = WhisperTranscriber(args.model)
-    stt.warmup()
-    print(f"Model ready in {time.perf_counter() - t:.1f} s.", flush=True)
+    stt = WhisperTranscriber(args.model, vocabulary=vocabulary(args), hint=args.hint)  # warms up
+    say(f"Model ready in {time.perf_counter() - t:.1f} s.")
 
     if args.wav:
         audio = load_wav(args.wav, config.sample_rate)
@@ -88,27 +118,35 @@ async def main(args: argparse.Namespace) -> int:
                     "default input")
         print(f"Listening on: {name}. Speak now; press Esc to stop.\n", flush=True)
 
-    loop = ListenLoop(intents, timer, stt, source, config, killed=lambda: ks.killed, on_event=on_event)
     try:
-        await asyncio.wait_for(loop.run(), timeout=args.seconds)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-        pass
+        intents = await run_session(args, stt, source, killed=lambda: ks.killed)
     finally:
         ks.disarm()
-    print(f"\nStopped. Last intent: v{intents.current.version} {intents.current.text!r}")
+    say(f"\nStopped. Last intent: v{intents.current.version} {intents.current.text!r}")
     return 0
 
 
-if __name__ == "__main__":
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    defaults = ListenConfig()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--list-devices", action="store_true", help="list input devices and exit")
     parser.add_argument("--device", help="input device index or part of its name (default: system default)")
     parser.add_argument("--model", default="base.en", choices=["base.en", "small.en", "tiny.en"])
-    parser.add_argument("--silence-ms", type=int, default=600, help="silence that ends an utterance")
+    parser.add_argument("--silence-ms", type=int, default=defaults.silence_end_ms,
+                        help="silence that ends an utterance (ms)")
+    parser.add_argument("--stable-ms", type=int, default=defaults.stable_ms,
+                        help="partial unchanged this long counts as stable (ms)")
+    parser.add_argument("--hint", default="prompt", choices=HINT_MODES,
+                        help="how the vocabulary is passed to whisper (default: prompt)")
+    parser.add_argument("--vocab", help="comma-separated words to expect (default: common apps and actions)")
     parser.add_argument("--seconds", type=float, default=None, help="stop after this long")
     parser.add_argument("--wav", help="replay a 16-bit PCM WAV file instead of the mic")
     parser.add_argument("--text", help="inject this command as text (no mic, no model)")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_args()
     if args.list_devices:
         for d in list_input_devices():
             print(f"{'*' if d.is_default else ' '} {d.index:>3}  {d.name}  [{d.hostapi}, {d.channels} ch, "
