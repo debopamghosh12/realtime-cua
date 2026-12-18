@@ -9,6 +9,7 @@ from realtime_cua.audio import ArraySource
 from realtime_cua.listen import IntentTracker, ListenConfig, ListenLoop
 from realtime_cua.safety import KillSwitch
 from realtime_cua.state import IntentState
+from realtime_cua.stt import normalize
 from realtime_cua.timing import StageTimer
 
 RATE = 16000
@@ -632,3 +633,126 @@ async def test_unfinished_command_is_never_stable(text):
     await loop.run()
     assert "stable" not in [e.kind for e in events]
     assert events[-1].kind == "final" and intents.current.stable  # the final itself is still stable
+
+
+# ---------- cost per utterance stays flat across a session ----------
+
+class RealtimeSource:
+    """Hands out blocks at real-time pace with real timestamps, like the microphone."""
+
+    def __init__(self, audio, block_ms=30):
+        self.audio, self.n = audio, int(RATE * block_ms / 1000)
+
+    async def blocks(self):
+        t0 = time.perf_counter()
+        for i in range(0, len(self.audio) - self.n + 1, self.n):
+            await asyncio.sleep(max(0.0, t0 + (i + self.n) / RATE - time.perf_counter()))
+            yield self.audio[i:i + self.n], time.perf_counter()
+
+
+async def test_transcription_cost_depends_only_on_each_utterance():
+    lengths = []
+
+    class CostByLength:  # 40 ms + 40 ms per second of audio, in a worker thread
+        def transcribe(self, a):
+            lengths.append(len(a) / RATE)
+            time.sleep(0.04 + 0.04 * len(a) / RATE)
+            return "open notepad"
+
+    utterance_s = 0.6
+    audio = np.concatenate([quiet(0.3)] + [x for _ in range(5) for x in (voice(utterance_s), quiet(0.9))])
+    events = []
+    loop = ListenLoop(IntentState(), StageTimer(), CostByLength(), RealtimeSource(audio), ListenConfig(),
+                      on_event=events.append)
+    await loop.run()
+    delays = [e.delay_ms for e in events if e.kind == "final"]
+    assert len(delays) == 5
+    assert max(delays) - min(delays) < 60  # the fifth command is no slower than the first
+    longest = 0.3 + utterance_s + 0.2 + 0.04  # preroll + speech + tail: never earlier utterances
+    assert max(lengths) <= longest
+
+
+async def test_transcription_runs_in_a_worker_thread_and_never_stalls_the_event_loop():
+    import threading
+    threads, gaps = [], []
+
+    class Slow:
+        def transcribe(self, a):
+            threads.append(threading.current_thread())
+            time.sleep(0.3)
+            return "open notepad"
+
+    async def ticker():
+        last = time.perf_counter()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    tick = asyncio.create_task(ticker())
+    audio = np.concatenate([quiet(0.3), voice(0.8), quiet(1.0)])
+    await ListenLoop(IntentState(), StageTimer(), Slow(), RealtimeSource(audio), ListenConfig()).run()
+    tick.cancel()
+    assert threads and all(t is not threading.main_thread() for t in threads)
+    assert max(gaps) < 0.1  # 300 ms transcriptions never blocked the loop (screen capture shares it)
+
+
+# ---------- merging utterances ----------
+
+def test_merge_window_default_and_config():
+    assert ListenConfig().merge_ms == 700
+    intents = IntentState(clock=lambda: 0.0)
+    t = IntentTracker(intents, merge_s=0.2)
+    t.begin_utterance("utt-1", 0.0)
+    t.update("Click the", ts=0.0, final=True)
+    t.end_utterance(1.0)
+    t.begin_utterance("utt-2", 1.4)  # 400 ms: inside the default window, outside this one
+    t.update("submit button", ts=0.0, final=True)
+    assert intents.current.text == "submit button"
+
+
+@pytest.mark.parametrize("repeat", [["Open Notepad."], ["Open.", "Open Notepad."], ["open notepad"]])
+def test_repeating_the_same_command_inside_the_window_never_duplicates_it(tracker, repeat):
+    t, intents = tracker
+    feed(t, final_text="Open Notepad.")
+    t.end_utterance(end_ts=1.0)
+    t.begin_utterance("utt-2", start_ts=1.3)
+    feed(t, *repeat[:-1], final_text=repeat[-1])
+    assert normalize(intents.current.text) == "open notepad"
+    t.end_utterance(end_ts=2.0)
+    t.begin_utterance("utt-3", start_ts=2.3)  # and a third time
+    feed(t, "Open.", final_text="Open Notepad.")
+    assert normalize(intents.current.text) == "open notepad"
+
+
+def test_repeat_inside_the_window_is_still_a_new_instruction(tracker):
+    t, intents = tracker
+    feed(t, final_text="Scroll down")
+    t.end_utterance(end_ts=1.0)
+    t.begin_utterance("utt-2", start_ts=1.3)
+    feed(t, final_text="Scroll down")
+    assert intents.current.version == 2 and intents.current.task_id == "utt-2"
+
+
+def test_real_continuation_inside_the_window_still_merges(tracker):
+    t, intents = tracker
+    feed(t, final_text="Open Notepad")
+    t.end_utterance(end_ts=1.0)
+    t.begin_utterance("utt-2", start_ts=1.3)
+    feed(t, "and type", final_text="and type hello")
+    assert intents.current.text == "Open Notepad and type hello"
+
+
+# ---------- stable partial timing ----------
+
+async def test_stable_event_carries_the_time_speech_stopped():
+    stt = FakeTranscriber([(0.0, "open notepad")])
+    config = ListenConfig(silence_end_ms=600, stable_ms=250, partial_interval_ms=30)
+    loop, intents, timer, events = make_loop(np.concatenate([quiet(0.5), voice(0.4), quiet(1.0)]), stt,
+                                             config=config)
+    await loop.run()
+    stable = next(e for e in events if e.kind == "stable")
+    end = timer.first(intents.current.task_id, "speech_end").ts
+    assert stable.speech_ts == pytest.approx(end)
+    assert stable.ts - stable.speech_ts == pytest.approx(0.25, abs=0.04)

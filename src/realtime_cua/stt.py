@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
+from dataclasses import dataclass
 from typing import Callable, Protocol
 
 import numpy as np
@@ -37,6 +40,23 @@ def is_noise_transcript(text: str) -> bool:
     return " ".join(words) in NOISE_TRANSCRIPTS
 
 
+@dataclass
+class TranscriptionStats:
+    """Whisper calls since start-up (warm-up excluded)."""
+    calls: int = 0
+    audio_s: float = 0.0  # seconds of audio transcribed
+    busy_s: float = 0.0  # seconds spent transcribing
+    last: tuple[float, float] | None = None  # (audio seconds, seconds taken) of the latest call
+
+    @property
+    def ms_per_audio_s(self) -> float:
+        return 1000.0 * self.busy_s / self.audio_s if self.audio_s else 0.0
+
+    @property
+    def ms_per_call(self) -> float:
+        return 1000.0 * self.busy_s / self.calls if self.calls else 0.0
+
+
 class Transcriber(Protocol):
     def transcribe(self, audio: np.ndarray) -> str:
         """16 kHz mono float32 -> text."""
@@ -45,7 +65,8 @@ class Transcriber(Protocol):
 class WhisperTranscriber:
     def __init__(self, model: str = "base.en", device: str = "cpu", compute_type: str = "int8",
                  num_workers: int = 2, model_factory: Callable | None = None,
-                 vocabulary: tuple[str, ...] = DEFAULT_VOCABULARY, hint: str = "prompt", warmup: bool = True) -> None:
+                 vocabulary: tuple[str, ...] = DEFAULT_VOCABULARY, hint: str = "prompt", warmup: bool = True,
+                 clock: Callable[[], float] = time.perf_counter) -> None:
         """``hint``: "prompt" passes the vocabulary as initial_prompt (default), "hotwords" as
         faster-whisper hotwords, "none" disables it. hotwords made tiny.en hallucinate the hint
         words on background noise in testing; the prompt did not."""
@@ -62,17 +83,30 @@ class WhisperTranscriber:
             self._hint_kwargs["initial_prompt"] = f"Voice commands for a Windows PC: {words}."
         elif hint == "hotwords" and vocabulary:
             self._hint_kwargs["hotwords"] = words
+        self._clock = clock
+        self._lock = threading.Lock()  # calls come from two worker threads
         if warmup:
             self.warmup()
+        self.stats = TranscriptionStats()
 
     def transcribe(self, audio: np.ndarray) -> str:
         if len(audio) == 0:
             return ""
+        start = self._clock()
         segments, _info = self._model.transcribe(
             audio, language="en", beam_size=1, vad_filter=False,
             condition_on_previous_text=False, without_timestamps=True, **self._hint_kwargs,
         )
-        return "".join(seg.text for seg in segments).strip()
+        text = "".join(seg.text for seg in segments).strip()  # segments decode lazily: time includes them
+        taken, audio_s = self._clock() - start, len(audio) / 16000
+        stats = getattr(self, "stats", None)  # not counted during warm-up
+        if stats is not None:
+            with self._lock:
+                stats.calls += 1
+                stats.audio_s += audio_s
+                stats.busy_s += taken
+                stats.last = (audio_s, taken)
+        return text
 
     def warmup(self) -> None:
         """Run once on silence so the first real utterance doesn't pay the start-up cost."""

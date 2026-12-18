@@ -136,3 +136,33 @@ def test_hint_word_repeated_is_noise(text):
 @pytest.mark.parametrize("text", ["click click", "double click the tab", "scroll down scroll down"])
 def test_repetition_rule_keeps_real_commands(text):
     assert not is_noise_transcript(text)
+
+
+# ---------- per-call cost: depends only on the audio given ----------
+
+def test_every_call_gets_the_same_fixed_options_and_only_its_own_audio():
+    model = FakeModel()
+    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: model, warmup=False)
+    clips = [np.ones(n, np.float32) for n in (16000, 24000, 16000, 32000, 16000)]
+    for clip in clips:
+        t.transcribe(clip)
+    assert [len(a) for a, _ in model.calls] == [len(c) for c in clips]  # nothing carried between calls
+    assert all(kw == model.calls[0][1] for _, kw in model.calls)  # prompt does not grow
+
+
+def test_stats_report_time_per_second_of_audio_and_exclude_warmup():
+    now = {"t": 0.0}
+
+    class TimedModel(FakeModel):
+        def transcribe(self, audio, **kwargs):
+            now["t"] += 0.1 + 0.2 * len(audio) / 16000  # 100 ms + 200 ms per second of audio
+            return super().transcribe(audio, **kwargs)
+
+    t = WhisperTranscriber("base.en", model_factory=lambda *a, **k: TimedModel(), clock=lambda: now["t"])
+    assert t.stats.calls == 0  # warm-up is not counted
+    t.transcribe(np.ones(16000, np.float32))
+    t.transcribe(np.ones(32000, np.float32))
+    s = t.stats
+    assert s.calls == 2 and s.audio_s == pytest.approx(3.0) and s.busy_s == pytest.approx(0.8)
+    assert s.ms_per_audio_s == pytest.approx(800 / 3)
+    assert s.last == (pytest.approx(2.0), pytest.approx(0.5))  # (audio seconds, seconds taken)

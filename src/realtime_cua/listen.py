@@ -69,11 +69,18 @@ def _correction_after(words: list[str], seen: int) -> bool:
 class _UtteranceIntent:
     start_ts: float
     prev_task: str | None  # the utterance just before, if this one started soon enough to extend it
-    joined: bool = False  # the pause was so short that this is the same sentence
+    joined: bool = False  # started inside the merge window: may be the rest of the same sentence
     has_intent: bool = False
+    base: str | None = None  # the earlier instruction this utterance extends, if any
     prefix: str = ""
     last_norm: str = ""
     seen_words: int = 0  # word count at the last bump
+
+
+def _is_repeat(text: str, base: str) -> bool:
+    """True if ``text`` says (the start of) ``base`` again: "Open." or "Open Notepad" after "Open Notepad"."""
+    new, old = normalize(text), normalize(base)
+    return bool(new) and (old + " ").startswith(new + " ")
 
 
 class IntentTracker:
@@ -82,13 +89,31 @@ class IntentTracker:
     Transcripts may arrive late (a final is computed in the background while the
     next utterance has already started), so state is kept per utterance and a late
     transcript never overwrites an intent that a newer utterance already set.
+
+    Merging utterances into one instruction. The end of speech is a short silence
+    (300 ms), so one spoken sentence can arrive as several utterances: "Open Chrome,"
+    [pause] "and search for weather". An utterance extends the previous instruction,
+    as "<previous text> <new text>", only when all of these hold:
+
+    * the previous instruction came from the utterance just before this one (nothing
+      newer replaced it), and
+    * either this utterance started within ``merge_s`` (default 0.7 s) of the end of
+      the previous one, or it starts with a continuation or correction word ("and",
+      "then", "no", "actually", ...) and started within ``continuation_window_s``
+      (2 s) of it: "Open Notepad." [1 s] "No, Calculator." is one corrected command, and
+    * it does not just repeat the previous instruction. "Open Notepad" said again,
+      or its start ("Open."), is a new instruction with that text, never
+      "Open Notepad. Open Notepad.". This is checked on every partial, because
+      "Open." can grow into a repeat or into something new.
+
+    Anything else, including every utterance after the windows, is a new instruction.
     """
 
-    def __init__(self, intents: IntentState, continuation_window_s: float = 2.0, join_gap_s: float = 0.7,
+    def __init__(self, intents: IntentState, continuation_window_s: float = 2.0, merge_s: float = 0.7,
                  keep: int = 8) -> None:
         self._intents = intents
         self._window = continuation_window_s
-        self._join_gap = join_gap_s
+        self._merge = merge_s
         self._keep = keep
         self._utts: dict[str, _UtteranceIntent] = {}
         self._latest: str | None = None
@@ -98,7 +123,7 @@ class IntentTracker:
         prev = self._last_end
         gap = None if prev is None else start_ts - prev[1]
         follows = gap is not None and gap <= self._window
-        joined = gap is not None and gap <= self._join_gap
+        joined = gap is not None and gap <= self._merge
         self._utts[task_id] = _UtteranceIntent(start_ts, prev[0] if follows else None, joined)
         self._latest = task_id
         while len(self._utts) > self._keep:
@@ -128,8 +153,10 @@ class IntentTracker:
             words = normalize(text).split()
             starter = words[0] in CONTINUATION_WORDS or any(words[:len(m)] == m for m in CORRECTION_MARKERS)
             if (starter or u.joined) and u.prev_task is not None and current.task_id == u.prev_task:
-                u.prefix = current.text.strip() + " "
+                u.base = current.text.strip()
+            u.prefix = self._prefix_for(u, text)
             return self._bump(tid, u, u.prefix + text.strip(), ts, final)
+        u.prefix = self._prefix_for(u, text)
         full = u.prefix + text.strip()
         if full == current.text and not final:
             return "none"  # nothing new (and keeps a stable mark in place)
@@ -138,6 +165,12 @@ class IntentTracker:
         self._intents.revise(full, ts, final=final)
         u.last_norm = normalize(full)
         return "revise"
+
+    @staticmethod
+    def _prefix_for(u: _UtteranceIntent, text: str) -> str:
+        if u.base is None or _is_repeat(text, u.base):
+            return ""
+        return u.base + " "
 
     def _is_newer(self, other_task: str | None, u: _UtteranceIntent) -> bool:
         other = self._utts.get(other_task) if other_task else None
@@ -187,7 +220,7 @@ class ListenConfig:
     tail_ms: int = 200  # audio kept after the last voiced block for the final transcript
     max_utterance_s: float = 15.0
     continuation_window_s: float = 2.0  # "...and type hello" after a pause this short extends the last command
-    join_gap_ms: int = 700  # an utterance starting this soon after the last one continues the same sentence
+    merge_ms: int = 700  # an utterance starting this soon after the last one may continue it (see IntentTracker)
     pause_ms: int = 90  # silence this long starts transcribing everything said so far
     stable_ms: int = 250  # partial text unchanged this long (or this much silence after it) = stable
 
@@ -202,7 +235,8 @@ class TranscriptEvent:
     revision: int
     decision: str | None = None  # bump | revise | none | stale
     delay_ms: float | None = None  # final only: end of speech -> final transcript
-    intent_text: str = ""  # the instruction after this event (may include an earlier utterance)
+    intent_text: str = ""
+    speech_ts: float | None = None  # stable only: when the last speech was heard  # the instruction after this event (may include an earlier utterance)
 
 
 @dataclass
@@ -260,7 +294,7 @@ class ListenLoop:
         self._clock = clock
         self._threaded = threaded
         self._vad = vad or EnergyVAD(block_ms=config.block_ms)
-        self._tracker = IntentTracker(intents, config.continuation_window_s, config.join_gap_ms / 1000.0)
+        self._tracker = IntentTracker(intents, config.continuation_window_s, config.merge_ms / 1000.0)
         self._ids = itertools.count(1)
         self._preroll: deque[np.ndarray] = deque(maxlen=max(1, config.preroll_ms // config.block_ms))
         self._u: _Utterance | None = None
@@ -399,7 +433,7 @@ class ListenLoop:
             return  # a newer utterance owns the intent
         u.stable_marked = True
         self._timer.mark(u.task_id, "stable_partial", ts=now)
-        self._emit("stable", text, now, u.task_id)
+        self._emit("stable", text, now, u.task_id, speech_ts=u.last_voiced_ts)
 
     async def _end(self, u: _Utterance) -> None:
         u.ended = True

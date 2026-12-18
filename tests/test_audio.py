@@ -161,3 +161,16 @@ def test_default_device_detected_when_sounddevice_returns_a_pair_object():
     sd = FakeSd()
     sd.default.device = Pair()
     assert [d.index for d in list_input_devices(sd) if d.is_default] == [3]
+
+
+async def test_paced_array_source_keeps_real_time_over_a_long_replay():
+    import time
+    audio = np.zeros(int(RATE * 1.5), np.float32)
+    start = time.perf_counter()
+    src = ArraySource(audio, RATE, block_ms=30, start_ts=start, pace_s=0.03)
+    last = None
+    async for _block, ts in src.blocks():
+        last = ts
+    # a replayed block is handed out no earlier than, and close to, the moment it would arrive from a mic
+    assert abs(time.perf_counter() - last) < 0.03
+    assert last == pytest.approx(start + 1.5, abs=1e-6)

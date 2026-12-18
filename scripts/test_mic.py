@@ -43,26 +43,50 @@ def say(line: str) -> None:
     print(line, flush=True)
 
 
-def format_event(e: TranscriptEvent, silence_end_ms: int) -> str | None:
-    version = f"v{e.version}.{e.revision}"
-    if e.kind == "speech_start":
-        return f"{stamp(e.ts)} speech started ({e.task_id})"
-    if e.kind == "speech_end":
-        return f"{stamp(e.ts)} speech ended"
-    if e.kind == "discarded":
-        return f"{stamp(e.ts)} (noise ignored)"
-    if e.kind == "partial":
-        return f"{stamp(e.ts)}   partial {version:<6} {e.decision:<6} {e.text!r}{instruction(e)}"
-    if e.kind == "stable":
-        return f"{stamp(e.ts)}   STABLE  {version:<6}        {e.intent_text!r}  (inference may start now)"
-    if e.kind in ("final", "injected"):
-        line = f"{stamp(e.ts)} FINAL   {version:<6} {e.decision:<6} {e.text!r}{instruction(e)}"
-        if e.delay_ms is not None:
-            stt_ms = max(0.0, e.delay_ms - silence_end_ms)
-            line += (f"\n           end of speech -> final: {e.delay_ms:.0f} ms "
-                     f"({silence_end_ms} ms silence to detect the end + {stt_ms:.0f} ms transcription)")
-        return line
-    return None
+class EventPrinter:
+    """Formats listen events; remembers each utterance's stable time to show its lead over the final."""
+
+    def __init__(self, silence_end_ms: int, stats=None) -> None:
+        self.silence_end_ms = silence_end_ms
+        self.stats = stats  # TranscriptionStats of the real model, if any
+        self._stable_at: dict[str | None, float] = {}
+
+    def format(self, e: TranscriptEvent) -> str | None:
+        version = f"v{e.version}.{e.revision}"
+        if e.kind == "speech_start":
+            return f"{stamp(e.ts)} speech started ({e.task_id})"
+        if e.kind == "speech_end":
+            return f"{stamp(e.ts)} speech ended"
+        if e.kind == "discarded":
+            return f"{stamp(e.ts)} (noise ignored)"
+        if e.kind == "partial":
+            return f"{stamp(e.ts)}   partial {version:<6} {e.decision:<6} {e.text!r}{instruction(e)}"
+        if e.kind == "stable":
+            self._stable_at[e.task_id] = e.ts
+            after = (e.ts - e.speech_ts) * 1000 if e.speech_ts is not None else 0.0
+            return (f"{stamp(e.ts)}   STABLE  {version:<6}        {e.intent_text!r}  "
+                    f"({after:.0f} ms after speech stopped; inference may start now)")
+        if e.kind in ("final", "injected"):
+            line = f"{stamp(e.ts)} FINAL   {version:<6} {e.decision:<6} {e.text!r}{instruction(e)}"
+            if e.delay_ms is not None:
+                stt_ms = max(0.0, e.delay_ms - self.silence_end_ms)
+                line += (f"\n           end of speech -> final: {e.delay_ms:.0f} ms "
+                         f"({self.silence_end_ms} ms silence to detect the end + {stt_ms:.0f} ms more for the transcript)")
+                stable = self._stable_at.pop(e.task_id, None)
+                line += (f"\n           stable came {(e.ts - stable) * 1000:.0f} ms before this final"
+                         if stable is not None else "\n           no stable partial before this final")
+                if self.stats is not None and self.stats.last is not None:
+                    audio_s, taken = self.stats.last
+                    line += f"\n           last whisper call: {taken * 1000:.0f} ms for {audio_s:.2f} s of audio"
+            return line
+        return None
+
+
+def summary(model: str, stats) -> str:
+    if not stats.calls:
+        return f"{model}: no transcriptions."
+    return (f"{model}: {stats.calls} calls, {stats.audio_s:.1f} s of audio, "
+            f"{stats.ms_per_call:.0f} ms per call, {stats.ms_per_audio_s:.0f} ms per second of audio")
 
 
 def vocabulary(args: argparse.Namespace) -> tuple[str, ...]:
@@ -74,11 +98,12 @@ def vocabulary(args: argparse.Namespace) -> tuple[str, ...]:
 async def run_session(args: argparse.Namespace, stt, source, out=say, killed=None, clock=time.perf_counter
                       ) -> IntentState:
     """Run one listen session and print its events; ``stt``/``source`` may be fakes."""
-    config = ListenConfig(silence_end_ms=args.silence_ms, stable_ms=args.stable_ms)
+    config = ListenConfig(silence_end_ms=args.silence_ms, stable_ms=args.stable_ms, merge_ms=args.merge_ms)
     intents, timer = IntentState(), StageTimer()
+    printer = EventPrinter(config.silence_end_ms, getattr(stt, "stats", None))
 
     def on_event(e: TranscriptEvent) -> None:
-        line = format_event(e, config.silence_end_ms)
+        line = printer.format(e)
         if line:
             out(line)
 
@@ -123,6 +148,7 @@ async def main(args: argparse.Namespace) -> int:
     finally:
         ks.disarm()
     say(f"\nStopped. Last intent: v{intents.current.version} {intents.current.text!r}")
+    say("Transcription time, " + summary(args.model, stt.stats))
     return 0
 
 
@@ -131,7 +157,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--list-devices", action="store_true", help="list input devices and exit")
     parser.add_argument("--device", help="input device index or part of its name (default: system default)")
-    parser.add_argument("--model", default="base.en", choices=["base.en", "small.en", "tiny.en"])
+    parser.add_argument("--model", default="base.en", choices=["tiny.en", "base.en", "small.en"],
+                        help="whisper model size (default: base.en)")
+    parser.add_argument("--merge-ms", type=int, default=defaults.merge_ms,
+                        help="an utterance starting this soon after the last one may continue it (ms)")
     parser.add_argument("--silence-ms", type=int, default=defaults.silence_end_ms,
                         help="silence that ends an utterance (ms)")
     parser.add_argument("--stable-ms", type=int, default=defaults.stable_ms,

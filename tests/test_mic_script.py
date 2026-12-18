@@ -61,3 +61,30 @@ async def test_session_with_text_injection_needs_no_model(mic_script):
 def test_vocabulary_option_is_split_into_words(mic_script):
     args = mic_script.parse_args(["--vocab", "Blender, Paint ,GIMP"])
     assert mic_script.vocabulary(args) == ("Blender", "Paint", "GIMP")
+
+
+def test_model_and_merge_flags(mic_script):
+    args = mic_script.parse_args(["--model", "small.en", "--merge-ms", "400"])
+    assert (args.model, args.merge_ms) == ("small.en", 400)
+    assert mic_script.parse_args([]).merge_ms == 700
+    with pytest.raises(SystemExit):
+        mic_script.parse_args(["--model", "large"])
+
+
+async def test_stable_line_shows_time_after_speech_stopped_and_lead_over_final(mic_script):
+    args = mic_script.parse_args(["--silence-ms", "700"])
+    audio = np.concatenate([quiet(0.5), voice(1.0), quiet(1.5)])
+    lines = []
+    src = ArraySource(audio, RATE, 30, pace_s=0.005)
+    await mic_script.run_session(args, SameText(), src, out=lines.append, clock=lambda: src.now)
+    stable = next(line for line in lines if "STABLE" in line)
+    assert "ms after speech stopped" in stable
+    assert any("stable came" in line and "ms before this final" in line for line in lines)
+
+
+def test_summary_line_reports_ms_per_second_of_audio(mic_script):
+    from realtime_cua.stt import TranscriptionStats
+    stats = TranscriptionStats(calls=4, audio_s=6.0, busy_s=1.5, last=(1.5, 0.4))
+    line = mic_script.summary("base.en", stats)
+    assert "base.en" in line and "4 calls" in line and "250 ms per second of audio" in line
+    assert "375 ms per call" in line

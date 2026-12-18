@@ -107,7 +107,10 @@ def load_wav(path: str | Path, target_rate: int = 16000) -> np.ndarray:
 class ArraySource:
     """Replays an array in blocks with synthetic timestamps (tests, WAV replays).
 
-    ``pace_s`` sleeps between blocks (use the block length for real time).
+    ``pace_s`` is the wall-clock time per block (use the block length for real time). Block k
+    is handed out at k+1 paces after the start, measured against the clock rather than by
+    sleeping a fixed amount per block: on Windows each sleep overshoots, and fixed sleeps fell
+    about 10% behind real time, so replays reported end-of-speech delays that grew all session.
     ``now`` is the timestamp of the last block handed out.
     """
 
@@ -120,11 +123,13 @@ class ArraySource:
         self.now = start_ts
 
     async def blocks(self) -> AsyncIterator[Block]:
-        for start in range(0, len(self._audio), self._block):
+        t0 = time.perf_counter()
+        for k, start in enumerate(range(0, len(self._audio), self._block)):
             block = self._audio[start:start + self._block]
+            # also yields to the event loop when pace is 0
+            await asyncio.sleep(max(0.0, t0 + (k + 1) * self._pace - time.perf_counter()))
             self.now += len(block) / self._rate
             yield block, self.now
-            await asyncio.sleep(self._pace)  # also yields to the event loop when pace is 0
 
 
 class MicSource:
