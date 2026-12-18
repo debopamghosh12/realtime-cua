@@ -71,6 +71,15 @@ Tasks 1–2 were built to a revised brief. Later tasks must use these names inst
 - `timing.py`: `StageTimer` (`mark(task_id, stage, ts=None)`, `first`, `all`, `elapsed_ms`, `to_csv`). It replaces the `Timeline` in `metrics.py`. Stages: `speech_end, capture, stt, infer_start, first_token, action_ready, executed`. Tasks 10–17 map onto them as follows: `FIRST_CHUNK`→`first_token`, `ACTION_PARSED`→`action_ready`, `ACTION_EXECUTED`→`executed`, `INTENT_COMMITTED`→`stt`. Task 16 adds the remaining events (`response_complete`, `dropped`, `task_done`) to `STAGES`.
 - `safety.py`: `KillSwitch` (`arm(loop=None, *, spare=()) -> backend`, `trigger()`, `killed`, `raise_if_killed()`, `on_kill(cb)`, `async wait()`, `disarm()`) and `Killed`. The hook is pynput first, with the `keyboard` package as fallback. A kill cancels every task on the loop except the spared ones. This replaces `killswitch.py`. Only a human Esc kills: pynput drops injected keys, and with the `keyboard` backend Esc is ignored inside `kill_switch.sending_keys()` and for 50 ms after it. Task 12's driver must wrap every pyautogui call in `with kill_switch.sending_keys():`. Calling `arm()` again replaces the hook. Triggering before `arm()` is safe: `wait()` returns, and `arm()` then processes the kill.
 - `pynput>=1.7` was added to `requirements.txt`.
+- `observe.py` (Tasks 3–4 as built):
+  - `ObserveConfig(target_fps=30, diff_size=(160, 90), pixel_delta=12, min_changed_fraction=0.001, model_width=1280, mask=())`.
+  - `ObserveLoop(slot, open_backend=open_capture, config, killed, clock)` with `async run(duration=None) -> ObserveStats`.
+  - Frames go into `LatestFrame` as `Frame(data=ObservedFrame(image, small, model_width, captured_at))`, and `ObservedFrame.model_image()` returns the resized image for the model.
+  - `open_capture()` tries dxcam, then mss, and calls `ensure_dpi_aware()` first.
+  - Change detection compares against the last *published* frame.
+  - The dxcam camera is never released: dxcam 0.3.0 releases its duplicator twice and the process crashes.
+  - `check_capture_matches_input` moves to Task 12, where pyautogui is introduced.
+  - Measured on 1920×1080: dxcam reaches 30 FPS with grabs of about 2–4 ms; mss reaches 14 FPS at about 53 ms per grab.
 
 ---
 

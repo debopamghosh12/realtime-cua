@@ -17,3 +17,8 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not hardware and not network'"
+markers = [
+    "hardware: needs a real screen, mic or keyboard (run with -m hardware)",
+    "network: calls a real API (run with -m network)",
+]

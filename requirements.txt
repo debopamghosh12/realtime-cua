@@ -2,7 +2,8 @@
 google-genai>=1.0
 python-dotenv>=1.0
 numpy>=1.26
-dxcam>=0.0.5
+dxcam>=0.3
+mss>=9
 pyautogui>=0.9.54
 pynput>=1.7
 keyboard>=0.13.5
