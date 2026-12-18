@@ -16,6 +16,11 @@ dist/
 # Benchmark outputs
 results/
 
+# Local tooling
+CLAUDE.md
+.claude/
+docs/superpowers/
+
 # OS / editors
 Thumbs.db
 .DS_Store
