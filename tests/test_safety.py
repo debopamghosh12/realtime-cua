@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from realtime_cua.safety import Killed, KillSwitch, make_pynput_on_press
+from realtime_cua.safety import Killed, KillSwitch, PynputEscListener, make_pynput_on_press
 from realtime_cua.state import ActionQueue, QueueClosed
 
 
@@ -155,3 +155,66 @@ def test_pynput_on_press_matches_only_esc():
     on_press(keyboard.Key.enter)
     on_press(keyboard.Key.esc)
     assert hits == [1]
+
+
+class FakePynputModule:
+    """Mimics pynput on win32: ready is signalled before the hook installs, then the thread may exit."""
+
+    class Key:
+        esc = "esc"
+
+    def __init__(self, dies_after_ready):
+        self.dies_after_ready = dies_after_ready
+        module = self
+
+        class Listener:
+            def __init__(self, on_press):
+                self.alive = True
+
+            def start(self):
+                pass
+
+            def wait(self):
+                pass
+
+            def join(self, timeout=None):
+                if module.dies_after_ready:
+                    self.alive = False
+
+            def is_alive(self):
+                return self.alive
+
+            def stop(self):
+                self.alive = False
+
+        self.Listener = Listener
+
+
+def test_pynput_start_raises_if_hook_thread_dies_after_ready():
+    listener = PynputEscListener(keyboard_module=FakePynputModule(dies_after_ready=True))
+    with pytest.raises(RuntimeError, match="pynput"):
+        listener.start(lambda: None)
+
+
+def test_pynput_start_succeeds_when_thread_stays_alive():
+    PynputEscListener(keyboard_module=FakePynputModule(dies_after_ready=False)).start(lambda: None)
+
+
+async def test_dead_pynput_falls_back_to_keyboard():
+    ks = KillSwitch(listeners=[lambda: PynputEscListener(keyboard_module=FakePynputModule(True)),
+                               lambda: FakeListener("keyboard")])
+    assert ks.arm() == "keyboard"
+
+
+async def test_trigger_never_raises_on_hook_thread_when_loop_closes_mid_call():
+    class ClosingLoop:
+        def is_closed(self):
+            return False
+
+        def call_soon_threadsafe(self, *args):
+            raise RuntimeError("Event loop is closed")
+
+    ks = KillSwitch(listeners=[])
+    ks._loop = ClosingLoop()
+    ks.trigger()  # must not raise: an exception here would kill the pynput listener
+    assert ks.killed

@@ -30,11 +30,14 @@ class EscListener(Protocol):
     def stop(self) -> None: ...
 
 
-def make_pynput_on_press(on_esc: Callable[[], None]) -> Callable[[object], None]:
-    from pynput import keyboard
+def make_pynput_on_press(on_esc: Callable[[], None], esc_key: object = None) -> Callable[[object], None]:
+    if esc_key is None:
+        from pynput import keyboard
+
+        esc_key = keyboard.Key.esc
 
     def on_press(key: object) -> None:
-        if key == keyboard.Key.esc:
+        if key == esc_key:
             on_esc()
 
     return on_press
@@ -43,18 +46,24 @@ def make_pynput_on_press(on_esc: Callable[[], None]) -> Callable[[object], None]
 class PynputEscListener:
     name = "pynput"
 
-    def __init__(self) -> None:
-        from pynput import keyboard  # ImportError -> caller falls back
+    # pynput signals "ready" before it installs the Windows hook and swallows
+    # install errors, so a failed hook shows up only as the thread exiting.
+    HOOK_GRACE_S = 0.2
 
-        self._keyboard = keyboard
+    def __init__(self, keyboard_module=None) -> None:
+        if keyboard_module is None:
+            from pynput import keyboard as keyboard_module  # ImportError -> caller falls back
+
+        self._keyboard = keyboard_module
         self._listener = None
 
     def start(self, on_esc: Callable[[], None]) -> None:
-        listener = self._keyboard.Listener(on_press=make_pynput_on_press(on_esc))
+        listener = self._keyboard.Listener(on_press=make_pynput_on_press(on_esc, self._keyboard.Key.esc))
         listener.start()
         listener.wait()
+        listener.join(self.HOOK_GRACE_S)
         if not listener.is_alive():
-            raise RuntimeError("pynput keyboard listener stopped right after starting")
+            raise RuntimeError("pynput keyboard listener exited right after starting (hook not installed)")
         self._listener = listener
 
     def stop(self) -> None:
@@ -131,6 +140,7 @@ class KillSwitch:
         raise RuntimeError("could not install a global Esc hook: " + "; ".join(errors or ["no listeners"]))
 
     def disarm(self) -> None:
+        self._loop = None
         if self._listener is not None:
             self._listener.stop()
             self._listener = None
@@ -142,11 +152,14 @@ class KillSwitch:
                 return
             self._fired = True
         self._flag.set()
+        # Never raise here: this runs on the hook thread, and an exception would
+        # stop the pynput listener. Off-loop consumers still see ``killed``.
         loop = self._loop
-        if loop is None or loop.is_closed():
-            self._run_callbacks()
-            return
-        loop.call_soon_threadsafe(self._kill_on_loop)
+        try:
+            if loop is not None:
+                loop.call_soon_threadsafe(self._kill_on_loop)
+        except RuntimeError:  # loop closed between arm() and now
+            log.warning("kill switch fired after the event loop closed")
 
     def raise_if_killed(self) -> None:
         if self._flag.is_set():

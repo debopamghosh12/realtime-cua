@@ -50,7 +50,7 @@ async def worker(queue: ActionQueue) -> None:
 async def main(backend: str, timeout: float) -> int:
     ks = KillSwitch(listeners=BACKENDS[backend])
     name = ks.arm(spare={asyncio.current_task()})
-    queue: ActionQueue = ActionQueue()
+    queue: ActionQueue = ActionQueue(killed=lambda: ks.killed)
     killed_at: list[float] = []
     dropped: list[FakeAction] = []
     ks.on_kill(lambda: (killed_at.append(time.perf_counter()), dropped.extend(queue.close())))

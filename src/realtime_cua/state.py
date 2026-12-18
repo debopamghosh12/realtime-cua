@@ -136,10 +136,15 @@ class QueueClosed(Exception):
 
 
 class ActionQueue(Generic[T]):
-    """FIFO of actions tagged with the frame and intent they were planned against."""
+    """FIFO of actions tagged with the frame and intent they were planned against.
 
-    def __init__(self) -> None:
+    ``killed`` (e.g. ``lambda: kill_switch.killed``) is checked on every put/get, so
+    no action comes out after Esc even before the loop has run the kill callbacks.
+    """
+
+    def __init__(self, killed: Callable[[], bool] | None = None) -> None:
         self._items: deque[T] = deque()
+        self._killed = killed or (lambda: False)
         self._closed = False
         self._notifier = _Notifier()
 
@@ -148,13 +153,15 @@ class ActionQueue(Generic[T]):
 
     @property
     def closed(self) -> bool:
+        if not self._closed and self._killed():
+            self.close()
         return self._closed
 
     def put(self, item: T) -> bool:
         """Append ``item``; returns False (and drops it) if the queue is closed."""
         if not (hasattr(item, "frame_id") and hasattr(item, "intent_version")):
             raise TypeError("actions must have frame_id and intent_version")
-        if self._closed:
+        if self.closed:
             return False
         self._items.append(item)
         self._notifier.notify()
@@ -162,7 +169,7 @@ class ActionQueue(Generic[T]):
 
     async def get(self) -> T:
         while True:
-            if self._closed:
+            if self.closed:
                 raise QueueClosed()
             if self._items:
                 return self._items.popleft()

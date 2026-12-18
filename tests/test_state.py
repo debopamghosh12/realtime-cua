@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from dataclasses import dataclass
 
 import pytest
@@ -176,3 +177,14 @@ async def test_put_after_close_is_ignored_and_get_raises():
     assert len(q) == 0
     with pytest.raises(QueueClosed):
         await q.get()
+
+
+async def test_get_refuses_queued_actions_once_kill_flag_is_set():
+    # The kill flag is set on the hook thread before the loop runs close().
+    flag = threading.Event()
+    q = ActionQueue(killed=flag.is_set)
+    q.put(Act("a", 1, 1))
+    flag.set()
+    with pytest.raises(QueueClosed):
+        await q.get()
+    assert q.put(Act("b", 1, 1)) is False
