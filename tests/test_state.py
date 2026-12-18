@@ -188,3 +188,93 @@ async def test_get_refuses_queued_actions_once_kill_flag_is_set():
     with pytest.raises(QueueClosed):
         await q.get()
     assert q.put(Act("b", 1, 1)) is False
+
+
+# ---------- IntentState revisions (partial transcripts) ----------
+
+def test_revise_updates_text_but_keeps_version():
+    s = IntentState()
+    s.set("open", task_id="utt-1")
+    r = s.revise("open notepad")
+    assert (r.version, r.revision, r.text, r.task_id, r.final) == (1, 1, "open notepad", "utt-1", False)
+
+
+def test_set_resets_revision_and_records_task_and_final():
+    s = IntentState()
+    s.set("a")
+    s.revise("ab")
+    i = s.set("c", task_id="t9", final=True)
+    assert (i.version, i.revision, i.task_id, i.final) == (2, 0, "t9", True)
+
+
+def test_revise_can_mark_final():
+    s = IntentState()
+    s.set("open notepad")
+    assert s.revise("open notepad.", final=True).final is True
+
+
+async def test_wait_changed_ignores_revisions():
+    s = IntentState()
+    s.set("open")
+    waiter = asyncio.create_task(s.wait_changed(since_version=1))
+    await asyncio.sleep(0.01)
+    s.revise("open notepad")
+    await asyncio.sleep(0.01)
+    assert not waiter.done()
+    s.set("open calculator")
+    assert (await asyncio.wait_for(waiter, 0.1)).text == "open calculator"
+
+
+async def test_wait_update_wakes_on_revision():
+    s = IntentState()
+    s.set("open")
+    waiter = asyncio.create_task(s.wait_update(since_version=1, since_revision=0))
+    await asyncio.sleep(0.01)
+    s.revise("open notepad")
+    i = await asyncio.wait_for(waiter, 0.1)
+    assert (i.version, i.revision) == (1, 1)
+
+
+async def test_wait_update_times_out_with_none():
+    s = IntentState()
+    s.set("x")
+    assert await s.wait_update(since_version=1, since_revision=0, timeout=0.02) is None
+
+
+# ---------- stable partials ----------
+
+def test_mark_stable_keeps_text_and_version_and_wakes_update_waiters():
+    s = IntentState()
+    s.set("open notepad", task_id="u1")
+    i = s.mark_stable(version=1)
+    assert (i.version, i.revision, i.text, i.stable, i.final) == (1, 1, "open notepad", True, False)
+
+
+def test_mark_stable_ignores_an_older_version():
+    s = IntentState()
+    s.set("a")
+    s.set("b")
+    assert s.mark_stable(version=1) is None and not s.current.stable
+
+
+def test_revise_with_new_text_clears_stable():
+    s = IntentState()
+    s.set("open")
+    s.mark_stable(version=1)
+    assert s.revise("open notepad").stable is False
+
+
+def test_final_intents_are_stable():
+    s = IntentState()
+    assert s.set("stop", final=True).stable
+    s.set("open")
+    assert s.revise("open notepad", final=True).stable
+
+
+async def test_wait_update_wakes_on_stable():
+    s = IntentState()
+    s.set("open notepad")
+    waiter = asyncio.create_task(s.wait_update(since_version=1, since_revision=0))
+    await asyncio.sleep(0.01)
+    s.mark_stable(version=1)
+    assert (await asyncio.wait_for(waiter, 0.1)).stable

@@ -80,6 +80,21 @@ Tasks 1–2 were built to a revised brief. Later tasks must use these names inst
   - The dxcam camera is never released: dxcam 0.3.0 releases its duplicator twice and the process crashes.
   - `check_capture_matches_input` moves to Task 12, where pyautogui is introduced.
   - Measured on 1920×1080: dxcam reaches 30 FPS with grabs of about 2–4 ms; mss reaches 14 FPS at about 53 ms per grab.
+- Listen (Task 5 as built), split across `audio.py`, `vad.py`, `stt.py` and `listen.py`:
+  - **Audio:** `MicSource(device, 16000, 30 ms)` records at 16 kHz, or at the device's own rate with resampling. `list_input_devices()` and `resolve_device(index | name part)` pick the mic.
+  - **VAD:** `EnergyVAD` uses an adaptive noise floor.
+  - **STT:** `WhisperTranscriber("tiny.en", cpu, int8, vocabulary=DEFAULT_VOCABULARY, hint="prompt")` warms up on construction and decodes with beam_size=1 and condition_on_previous_text=False. The vocabulary (app names and action words) goes in as `initial_prompt`; `hint="hotwords"` exists but made tiny.en hallucinate "click, click, click" on noise, so a transcript of one word repeated 3+ times counts as noise.
+  - **Loop:** `ListenLoop(intents, timer, transcriber, source, ListenConfig, killed, on_event)`. `run()` reads the mic, and `inject(text, task_id)` is text injection for the benchmark.
+  - **IntentState:** now has `revise()`, which updates the text without a version bump, and `Intent` gained `task_id`, `revision` and `final`. `wait_update(version, revision)` wakes on revisions as well.
+  - **IntentTracker:** the first transcript of an utterance bumps the version. Growing partials and ASR wobble only revise. A correction ("... no, Calculator"), even after a pause, or replaced content bumps again. A late final from an older utterance never overwrites a newer intent.
+  - **Stages:** `speech_start`, `first_partial`, `stable_partial`, `speech_end`, `stt` (the final transcript).
+  - **Timing defaults:** the end of speech is 300 ms of silence (`silence_end_ms`). After a 90 ms pause (`pause_ms`) everything said so far is transcribed at once, and that result becomes the final if the silence holds. At most two transcriptions are outstanding.
+  - **App names:** `AppNameCorrector` (`appnames.py`, rapidfuzz) fixes the 1–2 words after open/close/launch/switch to/go to when they sound like Notepad, Calculator, Chrome, Settings or File Explorer ("Open look bad." → "Open Notepad."). The score is 40% spelling plus 60% sound key, with a default threshold of 60 and a keep list for real targets ("new tab", "calendar", "notes", ...). Events carry `raw_text`, and every correction is logged. Injected text is never corrected.
+  - **Merging:** an utterance extends the previous instruction only if it starts within `merge_ms` (700) of it, or within 2 s with a continuation or correction word, and it doesn't just repeat it. A repeat ("Open Notepad" again, or its start "Open.") is a new instruction with the same text. The full rule is in the `IntentTracker` docstring.
+  - **Threads:** transcription runs on a two-thread executor, never on the event loop, so screen capture keeps running while whisper is busy. `WhisperTranscriber.stats` (`TranscriptionStats`) reports calls, audio seconds and busy time, warm-up excluded.
+  - **Replays:** `ArraySource(pace_s=...)` paces against the clock. Fixed sleeps fell about 10% behind real time on Windows, which made end-of-speech delays grow during a `--wav` replay.
+  - **Stable partial:** `Intent.stable` is set via `IntentState.mark_stable(version)` when the same partial text repeats for `stable_ms` (250) or holds through 250 ms of silence, and never for text ending in "and", "then", "no" or another correction word. The infer loop can start on `stable` (wake with `wait_update`) instead of waiting for `final`.
+  - **Measured end of speech → final** (synthetic speech, this CPU): about 0.6–1.2 s with `tiny.en` and 0.9–1.5 s with `base.en`. One whisper call costs about 300 ms (tiny.en) or 650 ms (base.en) whatever the length, because whisper pads input to 30 s, and two at once take about 1.6× as long. With a 300 ms end-of-speech the stable partial arrives about when the final does; it gains 0.2–0.5 s with a longer `silence_end_ms`.
 
 ---
 
