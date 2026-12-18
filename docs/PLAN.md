@@ -61,6 +61,17 @@ The Gemini docs at ai.google.dev now redirect to aistudio.google.com/docs/*. Pri
 4. **A Gemini error mid-stream** (429, 5xx or network drop). Expected behaviour: the agent does not crash. Already-executed actions stay, status becomes `"error"`, one retry happens after 1 s, then it gives up. Test: Task 10 `test_stream_error_retries_once_then_sets_error`.
 5. **`dxcam.grab()` returns `None`** when nothing changed, and keeps doing so on the secure desktop or lock screen. Expected behaviour: the observe loop keeps the last frame and never publishes `None` or crashes. Test: Task 4 `test_none_grab_is_skipped`.
 
+## As-built notes (read before later tasks)
+
+Tasks 1–2 were built to a revised brief. Later tasks must use these names instead of the ones in the original Task 1/2 text:
+
+- `state.py`: `LatestFrame` (`publish(data, ts=None) -> Frame`, `latest`, `async wait_new(after_id, timeout=None)`), `Frame(frame_id, ts, data)`. It is strictly single-slot, with no ring. Task 11's region check must get the source frame some other way, for example by carrying it on the action.
+- `state.py`: `IntentState` (`set(text, ts=None) -> Intent`, `clear()`, `current`, `async wait_changed(since_version, timeout=None)`), `Intent(version, text, ts)`. Every `set` bumps the version.
+- `state.py`: `ActionQueue(killed=None)` (pass `lambda: kill_switch.killed` so nothing leaves the queue after Esc) (`put -> bool`, `async get`, `drop_older_than(version) -> list`, `clear()`, `close()`) and `QueueClosed`. Items need `.frame_id` and `.intent_version`. This replaces Task 10's `ActionQueue`.
+- `timing.py`: `StageTimer` (`mark(task_id, stage, ts=None)`, `first`, `all`, `elapsed_ms`, `to_csv`). It replaces the `Timeline` in `metrics.py`. Stages: `speech_end, capture, stt, infer_start, first_token, action_ready, executed`. Tasks 10–17 map onto them as follows: `FIRST_CHUNK`→`first_token`, `ACTION_PARSED`→`action_ready`, `ACTION_EXECUTED`→`executed`, `INTENT_COMMITTED`→`stt`. Task 16 adds the remaining events (`response_complete`, `dropped`, `task_done`) to `STAGES`.
+- `safety.py`: `KillSwitch` (`arm(loop=None, *, spare=()) -> backend`, `trigger()`, `killed`, `raise_if_killed()`, `on_kill(cb)`, `async wait()`, `disarm()`) and `Killed`. The hook is pynput first, with the `keyboard` package as fallback. A kill cancels every task on the loop except the spared ones. This replaces `killswitch.py`. Only a human Esc kills: pynput drops injected keys, and with the `keyboard` backend Esc is ignored inside `kill_switch.sending_keys()` and for 50 ms after it. Task 12's driver must wrap every pyautogui call in `with kill_switch.sending_keys():`. Calling `arm()` again replaces the hook. Triggering before `arm()` is safe: `wait()` returns, and `arm()` then processes the kill.
+- `pynput>=1.7` was added to `requirements.txt`.
+
 ---
 
 ## File Structure
