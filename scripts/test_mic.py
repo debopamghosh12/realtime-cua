@@ -20,6 +20,7 @@ import logging
 import sys
 import time
 
+from realtime_cua.appnames import DEFAULT_THRESHOLD, AppNameCorrector
 from realtime_cua.audio import ArraySource, MicSource, list_input_devices, load_wav, resolve_device
 from realtime_cua.listen import ListenConfig, ListenLoop, TranscriptEvent
 from realtime_cua.safety import KillSwitch
@@ -52,6 +53,12 @@ class EventPrinter:
         self._stable_at: dict[str | None, float] = {}
 
     def format(self, e: TranscriptEvent) -> str | None:
+        line = self._format(e)
+        if line is not None and e.raw_text and e.raw_text != e.text:
+            line += f"\n           corrected {e.raw_text!r} -> {e.text!r}"
+        return line
+
+    def _format(self, e: TranscriptEvent) -> str | None:
         version = f"v{e.version}.{e.revision}"
         if e.kind == "speech_start":
             return f"{stamp(e.ts)} speech started ({e.task_id})"
@@ -111,7 +118,7 @@ async def run_session(args: argparse.Namespace, stt, source, out=say, killed=Non
         ListenLoop(intents, timer, on_event=on_event, clock=clock).inject(args.text)
         return intents
     loop = ListenLoop(intents, timer, stt, source, config, killed=killed or (lambda: False), on_event=on_event,
-                      clock=clock)
+                      clock=clock, corrector=AppNameCorrector(threshold=args.app_threshold))
     try:
         await asyncio.wait_for(loop.run(), timeout=args.seconds)
     except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -157,8 +164,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--list-devices", action="store_true", help="list input devices and exit")
     parser.add_argument("--device", help="input device index or part of its name (default: system default)")
-    parser.add_argument("--model", default="base.en", choices=["tiny.en", "base.en", "small.en"],
-                        help="whisper model size (default: base.en)")
+    parser.add_argument("--model", default="tiny.en", choices=["tiny.en", "base.en", "small.en"],
+                        help="whisper model size (default: tiny.en)")
+    parser.add_argument("--app-threshold", type=float, default=DEFAULT_THRESHOLD,
+                        help="0-100 similarity needed to correct a misheard app name (default: %(default)s; "
+                             "101 turns correction off)")
     parser.add_argument("--merge-ms", type=int, default=defaults.merge_ms,
                         help="an utterance starting this soon after the last one may continue it (ms)")
     parser.add_argument("--silence-ms", type=int, default=defaults.silence_end_ms,

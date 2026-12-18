@@ -756,3 +756,32 @@ async def test_stable_event_carries_the_time_speech_stopped():
     end = timer.first(intents.current.task_id, "speech_end").ts
     assert stable.speech_ts == pytest.approx(end)
     assert stable.ts - stable.speech_ts == pytest.approx(0.25, abs=0.04)
+
+
+# ---------- app-name correction ----------
+
+async def test_transcripts_are_corrected_and_keep_the_raw_text():
+    stt = FakeTranscriber([(0.0, "Open look bad.")])
+    loop, intents, _, events = make_loop(np.concatenate([quiet(0.5), voice(1.0), quiet(1.0)]), stt)
+    await loop.run()
+    final = next(e for e in events if e.kind == "final")
+    assert (final.raw_text, final.text) == ("Open look bad.", "Open Notepad.")
+    assert intents.current.text == "Open Notepad."
+    partial = next(e for e in events if e.kind == "partial")
+    assert partial.text == "Open Notepad." and partial.raw_text == "Open look bad."
+
+
+async def test_correction_can_be_switched_off():
+    stt = FakeTranscriber([(0.0, "Open look bad.")])
+    src = ArraySource(np.concatenate([quiet(0.5), voice(1.0), quiet(1.0)]), RATE, 30)
+    intents, events = IntentState(), []
+    loop = ListenLoop(intents, StageTimer(), stt, src, ListenConfig(), on_event=events.append,
+                      clock=lambda: src.now, threaded=False, corrector=None)
+    await loop.run()
+    assert intents.current.text == "Open look bad."
+
+
+def test_injected_text_is_never_corrected():
+    intents = IntentState()
+    ListenLoop(intents, StageTimer()).inject("Open look bad.")
+    assert intents.current.text == "Open look bad."

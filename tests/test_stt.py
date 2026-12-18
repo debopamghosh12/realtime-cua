@@ -166,3 +166,9 @@ def test_stats_report_time_per_second_of_audio_and_exclude_warmup():
     assert s.calls == 2 and s.audio_s == pytest.approx(3.0) and s.busy_s == pytest.approx(0.8)
     assert s.ms_per_audio_s == pytest.approx(800 / 3)
     assert s.last == (pytest.approx(2.0), pytest.approx(0.5))  # (audio seconds, seconds taken)
+
+
+def test_default_model_is_tiny_en():
+    made = []
+    WhisperTranscriber(model_factory=lambda *a, **k: made.append(a) or FakeModel(), warmup=False)
+    assert made[0][0] == "tiny.en"

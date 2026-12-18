@@ -63,7 +63,7 @@ class Transcriber(Protocol):
 
 
 class WhisperTranscriber:
-    def __init__(self, model: str = "base.en", device: str = "cpu", compute_type: str = "int8",
+    def __init__(self, model: str = "tiny.en", device: str = "cpu", compute_type: str = "int8",
                  num_workers: int = 2, model_factory: Callable | None = None,
                  vocabulary: tuple[str, ...] = DEFAULT_VOCABULARY, hint: str = "prompt", warmup: bool = True,
                  clock: Callable[[], float] = time.perf_counter) -> None:

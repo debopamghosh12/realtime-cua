@@ -88,3 +88,25 @@ def test_summary_line_reports_ms_per_second_of_audio(mic_script):
     line = mic_script.summary("base.en", stats)
     assert "base.en" in line and "4 calls" in line and "250 ms per second of audio" in line
     assert "375 ms per call" in line
+
+
+def test_default_model_flag_is_tiny_en(mic_script):
+    assert mic_script.parse_args([]).model == "tiny.en"
+
+
+async def test_corrections_are_printed(mic_script):
+    class Misheard:
+        def transcribe(self, audio):
+            return "Open look bad."
+
+    args = mic_script.parse_args([])
+    lines = []
+    src = ArraySource(np.concatenate([quiet(0.5), voice(1.0), quiet(1.0)]), RATE, 30, pace_s=0.005)
+    await mic_script.run_session(args, Misheard(), src, out=lines.append, clock=lambda: src.now)
+    assert any("corrected 'Open look bad.' -> 'Open Notepad.'" in line for line in lines)
+    assert any("FINAL" in line and "'Open Notepad.'" in line for line in lines)
+
+
+def test_app_threshold_flag(mic_script):
+    assert mic_script.parse_args([]).app_threshold == 60
+    assert mic_script.parse_args(["--app-threshold", "80"]).app_threshold == 80

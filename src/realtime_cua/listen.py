@@ -25,6 +25,7 @@ from typing import Callable
 
 import numpy as np
 
+from realtime_cua.appnames import AppNameCorrector
 from realtime_cua.audio import AudioSource
 from realtime_cua.state import Intent, IntentState
 from realtime_cua.stt import Transcriber, is_noise_transcript, normalize
@@ -225,6 +226,9 @@ class ListenConfig:
     stable_ms: int = 250  # partial text unchanged this long (or this much silence after it) = stable
 
 
+_DEFAULT = object()  # "use the default" marker, so None can mean "off"
+
+
 @dataclass(frozen=True)
 class TranscriptEvent:
     kind: str  # speech_start | partial | speech_end | final | discarded | injected
@@ -235,8 +239,9 @@ class TranscriptEvent:
     revision: int
     decision: str | None = None  # bump | revise | none | stale
     delay_ms: float | None = None  # final only: end of speech -> final transcript
-    intent_text: str = ""
-    speech_ts: float | None = None  # stable only: when the last speech was heard  # the instruction after this event (may include an earlier utterance)
+    intent_text: str = ""  # the instruction after this event (may include an earlier utterance)
+    speech_ts: float | None = None  # stable only: when the last speech was heard
+    raw_text: str = ""  # partial/final: the transcript before app-name correction
 
 
 @dataclass
@@ -283,6 +288,7 @@ class ListenLoop:
         clock: Callable[[], float] = time.perf_counter,
         threaded: bool = True,
         vad: EnergyVAD | None = None,
+        corrector: AppNameCorrector | None = _DEFAULT,
     ) -> None:
         self._intents = intents
         self._timer = timer
@@ -293,6 +299,8 @@ class ListenLoop:
         self._on_event = on_event or (lambda e: None)
         self._clock = clock
         self._threaded = threaded
+        # Fixes misheard app names in transcripts (not in injected text); None turns it off.
+        self._corrector = AppNameCorrector() if corrector is _DEFAULT else corrector
         self._vad = vad or EnergyVAD(block_ms=config.block_ms)
         self._tracker = IntentTracker(intents, config.continuation_window_s, config.merge_ms / 1000.0)
         self._ids = itertools.count(1)
@@ -416,8 +424,9 @@ class ListenLoop:
         if not u.had_partial:
             u.had_partial = True
             self._timer.mark(u.task_id, "first_partial", ts=now)
+        raw, text = text, self._correct(text)
         decision = self._tracker.update(text, now, final=False, task_id=u.task_id)
-        self._emit("partial", text, now, u.task_id, decision=decision)
+        self._emit("partial", text, now, u.task_id, decision=decision, raw_text=raw)
         norm = normalize(text)
         if norm != u.stable_norm:
             u.stable_norm, u.stable_since, u.stable_marked = norm, now, False
@@ -468,10 +477,15 @@ class ListenLoop:
             await previous  # apply finals in the order the utterances ended
         now = self._clock()
         self._timer.mark(u.task_id, "stt", ts=now)
+        raw, text = text, self._correct(text)
         decision = self._tracker.update(text, now, final=True, task_id=u.task_id)
-        self._emit("final", text, now, u.task_id, decision=decision, delay_ms=(now - u.last_voiced_ts) * 1000.0)
+        self._emit("final", text, now, u.task_id, decision=decision, delay_ms=(now - u.last_voiced_ts) * 1000.0,
+                   raw_text=raw)
 
     # ----- helpers -----
+
+    def _correct(self, text: str) -> str:
+        return self._corrector.correct(text).text if self._corrector is not None else text
 
     def _new_task_id(self) -> str:
         return f"utt-{next(self._ids):04d}"
