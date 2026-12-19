@@ -1,5 +1,5 @@
 # Runtime
-google-genai>=1.0
+google-genai>=3.11,<4
 python-dotenv>=1.0
 numpy>=1.26
 dxcam>=0.3

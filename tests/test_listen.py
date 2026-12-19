@@ -785,3 +785,13 @@ def test_injected_text_is_never_corrected():
     intents = IntentState()
     ListenLoop(intents, StageTimer()).inject("Open look bad.")
     assert intents.current.text == "Open look bad."
+
+
+def test_a_completed_instruction_is_never_merged_into(tracker):
+    t, intents = tracker
+    feed(t, final_text="Open Notepad")
+    intents.complete(intents.current.version)  # the agent finished it
+    t.end_utterance(end_ts=1.0)
+    t.begin_utterance("utt-2", start_ts=1.3)  # inside the merge window
+    feed(t, final_text="and type hello")
+    assert intents.current.text == "and type hello" and not intents.current.done

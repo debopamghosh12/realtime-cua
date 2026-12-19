@@ -93,6 +93,7 @@ class Intent:
     revision: int = 0  # text refinements (partial transcripts) within one version
     final: bool = False  # True once the transcript for this instruction is final
     stable: bool = False  # text unlikely to change any more (stable partial, or final)
+    done: bool = False  # the agent finished this instruction: never extend or re-run it
 
 
 class IntentState:
@@ -122,7 +123,7 @@ class IntentState:
         i = self._intent
         stable = final or (i.stable and text == i.text)
         self._intent = Intent(i.version, text, self._clock() if ts is None else ts, i.task_id, i.revision + 1,
-                              final, stable)
+                              final, stable, i.done)
         self._notifier.notify()
         return self._intent
 
@@ -134,7 +135,16 @@ class IntentState:
         i = self._intent
         if i.version != version:
             return None
-        self._intent = Intent(i.version, i.text, i.ts, i.task_id, i.revision + 1, i.final, True)
+        self._intent = Intent(i.version, i.text, i.ts, i.task_id, i.revision + 1, i.final, True, i.done)
+        self._notifier.notify()
+        return self._intent
+
+    def complete(self, version: int) -> Intent | None:
+        """Mark the current instruction done (the model called ``done``); None if ``version`` is stale."""
+        i = self._intent
+        if i.version != version:
+            return None
+        self._intent = Intent(i.version, i.text, i.ts, i.task_id, i.revision + 1, i.final, i.stable, True)
         self._notifier.notify()
         return self._intent
 

@@ -1,0 +1,205 @@
+"""Gemini adapter: one persistent google-genai client, streamed function calls.
+
+Uses ``client.aio.models.generate_content_stream``. Measured against gemini-3.8-flash
+(2026-12-19): each function call arrives complete in its own chunk, about 50 ms apart,
+so every call is turned into an ``Action`` and yielded the moment its chunk arrives.
+Streaming of partial call arguments (``stream_function_call_arguments``) is documented
+as not supported on the Gemini API, so there is nothing to reassemble.
+
+The system prompt and tool list are fixed and built once. Implicit caching applies to
+a shared prefix only above the model's minimum (4,096 tokens for Flash); this request
+is about 1,400 tokens, so nothing is cached today and ``Usage.cached_tokens`` shows it
+if that ever changes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Callable
+
+from realtime_cua.actions import FUNCTION_DECLARATIONS, ActionError, parse_action
+from realtime_cua.adapters.base import AdapterError, FirstChunk, RateLimited, StreamItem, Usage
+from realtime_cua.prompts import SYSTEM_PROMPT
+
+log = logging.getLogger(__name__)
+
+THINKING_LEVELS = ("low", "medium", "high")  # "minimal" is rejected by gemini-3.8-flash
+
+
+@dataclass(frozen=True)
+class GeminiSettings:
+    api_key: str
+    model: str = "gemini-3.8-flash"
+    thinking_level: str = "low"  # the lowest level this model accepts
+    temperature: float = 0.1
+    timeout_s: float = 60.0  # whole HTTP request
+    first_chunk_timeout_s: float = 30.0  # nothing back at all after this long: give up and retry
+
+    def __post_init__(self) -> None:
+        if self.thinking_level not in THINKING_LEVELS:
+            raise ValueError(f"thinking_level must be one of {THINKING_LEVELS}, got {self.thinking_level!r}")
+
+    @classmethod
+    def from_env(cls, dotenv: bool = True) -> "GeminiSettings":
+        """GEMINI_API_KEY (required), GEMINI_MODEL, GEMINI_THINKING_LEVEL, from the environment or .env."""
+        if dotenv:
+            from dotenv import find_dotenv, load_dotenv
+            load_dotenv(find_dotenv(usecwd=True))
+        key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not key or key == "your-gemini-api-key-here":
+            raise ValueError("GEMINI_API_KEY is not set (put it in .env)")
+        return cls(api_key=key, model=os.environ.get("GEMINI_MODEL", cls.model),
+                   thinking_level=os.environ.get("GEMINI_THINKING_LEVEL", cls.thinking_level))
+
+
+def _make_client(settings: GeminiSettings, factory: Callable[..., Any] | None):
+    from google.genai import types
+    if factory is None:
+        from google import genai
+        factory = genai.Client
+    # One attempt per call: the infer loop owns retries and backoff, so a cancel or an
+    # Esc is never stuck behind the SDK's own retry sleeps.
+    options = types.HttpOptions(timeout=int(settings.timeout_s * 1000),
+                                retry_options=types.HttpRetryOptions(attempts=1))
+    return factory(api_key=settings.api_key, http_options=options)
+
+
+def _config(settings: GeminiSettings):
+    from google.genai import types
+    tools = [types.Tool(function_declarations=[
+        types.FunctionDeclaration(name=d["name"], description=d["description"],
+                                  parameters_json_schema=d["parameters"])
+        for d in FUNCTION_DECLARATIONS])]
+    return types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        temperature=settings.temperature,
+        tools=tools,
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        # ANY: the reply is always function calls (wait or done when there is nothing to do).
+        tool_config=types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="ANY")),
+        thinking_config=types.ThinkingConfig(thinking_level=settings.thinking_level),
+    )
+
+
+def _retry_after(details: Any) -> float | None:
+    """Seconds from a google.rpc.RetryInfo detail ("retryDelay": "12s"), if the error has one."""
+    try:
+        for d in details.get("error", {}).get("details", []) or []:
+            delay = d.get("retryDelay")
+            if delay:
+                m = re.fullmatch(r"([\d.]+)s", str(delay))
+                if m:
+                    return float(m.group(1))
+    except AttributeError:
+        pass
+    return None
+
+
+def _wrap(exc: BaseException) -> AdapterError:
+    from google.genai import errors
+    if isinstance(exc, errors.APIError):
+        code = exc.code or 0
+        message = f"Gemini API {code} {exc.status or ''}: {exc.message or ''}".strip()
+        if code == 429:
+            return RateLimited(message, retry_after=_retry_after(exc.details))
+        return AdapterError(message, retryable=code >= 500 or code == 408)
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return AdapterError(f"Gemini request timed out ({exc})", retryable=True)
+    return AdapterError(f"Gemini transport error: {type(exc).__name__}: {exc}", retryable=True)
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    try:
+        import httpx
+        if isinstance(exc, httpx.HTTPError):
+            return True
+    except ImportError:  # pragma: no cover
+        pass
+    return isinstance(exc, (OSError, ConnectionError, TimeoutError, asyncio.TimeoutError))
+
+
+class GeminiAdapter:
+    def __init__(self, settings: GeminiSettings, client: Any = None,
+                 client_factory: Callable[..., Any] | None = None) -> None:
+        self.settings = settings
+        self.client = client if client is not None else _make_client(settings, client_factory)
+        self._config = _config(settings)  # built once, reused by every request
+        self.invalid = 0  # malformed function calls skipped so far
+
+    async def stream_actions(self, jpeg: bytes, turn_text: str, frame_id: int, intent_version: int,
+                             screen_wh: tuple[int, int]) -> AsyncIterator[StreamItem]:
+        from google.genai import errors, types
+        contents = [types.Content(role="user", parts=[
+            types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"),
+            types.Part.from_text(text=turn_text),
+        ])]
+        start = time.perf_counter()
+        first_at: float | None = None
+        usage, actions, stream = Usage(), 0, None
+        try:
+            try:
+                async with asyncio.timeout(self.settings.first_chunk_timeout_s):
+                    stream = await self.client.aio.models.generate_content_stream(
+                        model=self.settings.model, contents=contents, config=self._config)
+                    iterator = stream.__aiter__()
+                    chunk = await iterator.__anext__()
+            except StopAsyncIteration:
+                chunk = None
+            except (asyncio.TimeoutError, TimeoutError):
+                raise AdapterError(f"no response within {self.settings.first_chunk_timeout_s:.0f} s "
+                                   "(timed out)", retryable=True) from None
+            first_at = time.perf_counter()
+            yield FirstChunk(first_at)
+            while chunk is not None:
+                usage = self._usage(chunk, usage)
+                for item in self._actions(chunk, frame_id, intent_version, screen_wh):
+                    actions += 1
+                    yield item
+                try:
+                    chunk = await iterator.__anext__()
+                except StopAsyncIteration:
+                    chunk = None
+        except AdapterError:
+            raise
+        except errors.APIError as exc:
+            raise _wrap(exc) from exc
+        except Exception as exc:
+            if _is_transport_error(exc):
+                raise _wrap(exc) from exc
+            raise
+        finally:
+            if stream is not None and hasattr(stream, "aclose"):
+                await stream.aclose()
+        log.info("gemini %s: tokens in=%d out=%d thought=%d cached=%d; first chunk %.0f ms, total %.0f ms, "
+                 "%d actions", self.settings.model, usage.input_tokens, usage.output_tokens, usage.thought_tokens,
+                 usage.cached_tokens, (first_at - start) * 1000, (time.perf_counter() - start) * 1000, actions)
+        yield usage
+
+    def _actions(self, chunk, frame_id: int, intent_version: int, screen_wh: tuple[int, int]):
+        candidates = chunk.candidates or []
+        if not candidates or candidates[0].content is None:
+            return
+        for part in candidates[0].content.parts or []:
+            call = part.function_call
+            if call is None:
+                if part.text:
+                    log.debug("gemini text (ignored): %s", part.text[:200])
+                continue
+            try:
+                yield parse_action(call.name or "", call.args, frame_id, intent_version, call.id, screen_wh)
+            except ActionError as exc:
+                self.invalid += 1
+                log.warning("invalid function call %s(%s) skipped: %s", call.name, call.args, exc)
+
+    @staticmethod
+    def _usage(chunk, previous: Usage) -> Usage:
+        u = chunk.usage_metadata
+        if u is None:
+            return previous  # counts are cumulative: the latest chunk that has them wins
+        return Usage(u.prompt_token_count or 0, u.candidates_token_count or 0, u.thoughts_token_count or 0,
+                     u.cached_content_token_count or 0)
