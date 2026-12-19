@@ -31,18 +31,23 @@ class Usage:
 
 
 class AdapterError(Exception):
-    """The request failed. ``retryable``: worth trying again (timeouts, 5xx, rate limits)."""
+    """The request failed. ``retryable``: worth trying again (timeouts, 5xx, rate limits).
 
-    def __init__(self, message: str, retryable: bool = False) -> None:
+    ``code`` is the HTTP status when the API answered with an error; ``timeout`` is True
+    when nothing came back in time.
+    """
+
+    def __init__(self, message: str, retryable: bool = False, code: int | None = None,
+                 timeout: bool = False) -> None:
         super().__init__(message)
-        self.retryable = retryable
+        self.retryable, self.code, self.timeout = retryable, code, timeout
 
 
 class RateLimited(AdapterError):
     """HTTP 429. ``retry_after``: seconds the server asked us to wait, if it said."""
 
     def __init__(self, message: str, retry_after: float | None = None) -> None:
-        super().__init__(message, retryable=True)
+        super().__init__(message, retryable=True, code=429)
         self.retry_after = retry_after
 
 

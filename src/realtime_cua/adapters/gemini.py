@@ -28,15 +28,28 @@ from realtime_cua.prompts import SYSTEM_PROMPT
 
 log = logging.getLogger(__name__)
 
-THINKING_LEVELS = ("low", "medium", "high")  # "minimal" is rejected by gemini-3.8-flash
+# "lowest": the lowest setting the model accepts, found once per model by trying
+# LOWEST_ORDER in turn ("off" = thinking_budget 0; gemini-3.8-flash rejects both "off"
+# and "minimal" and ends up on "low").
+THINKING_LEVELS = ("lowest", "off", "minimal", "low", "medium", "high")
+LOWEST_ORDER = ("off", "minimal", "low")
+_LOWEST: dict[str, str] = {}  # model -> lowest accepted setting, shared by every adapter in the process
+
+
+def thinking_config(setting: str):
+    from google.genai import types
+    if setting == "off":
+        return types.ThinkingConfig(thinking_budget=0)
+    return types.ThinkingConfig(thinking_level=setting)
 
 
 @dataclass(frozen=True)
 class GeminiSettings:
     api_key: str
     model: str = "gemini-3.8-flash"
-    thinking_level: str = "low"  # the lowest level this model accepts
+    thinking_level: str = "lowest"  # see THINKING_LEVELS
     temperature: float = 0.1
+    system_prompt: str = SYSTEM_PROMPT
     timeout_s: float = 60.0  # whole HTTP request
     first_chunk_timeout_s: float = 30.0  # nothing back at all after this long: give up and retry
 
@@ -69,20 +82,20 @@ def _make_client(settings: GeminiSettings, factory: Callable[..., Any] | None):
     return factory(api_key=settings.api_key, http_options=options)
 
 
-def _config(settings: GeminiSettings):
+def _config(settings: GeminiSettings, thinking: str):
     from google.genai import types
     tools = [types.Tool(function_declarations=[
         types.FunctionDeclaration(name=d["name"], description=d["description"],
                                   parameters_json_schema=d["parameters"])
         for d in FUNCTION_DECLARATIONS])]
     return types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
+        system_instruction=settings.system_prompt,
         temperature=settings.temperature,
         tools=tools,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         # ANY: the reply is always function calls (wait or done when there is nothing to do).
         tool_config=types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode="ANY")),
-        thinking_config=types.ThinkingConfig(thinking_level=settings.thinking_level),
+        thinking_config=thinking_config(thinking),
     )
 
 
@@ -107,9 +120,9 @@ def _wrap(exc: BaseException) -> AdapterError:
         message = f"Gemini API {code} {exc.status or ''}: {exc.message or ''}".strip()
         if code == 429:
             return RateLimited(message, retry_after=_retry_after(exc.details))
-        return AdapterError(message, retryable=code >= 500 or code == 408)
+        return AdapterError(message, retryable=code >= 500 or code == 408, code=code)
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
-        return AdapterError(f"Gemini request timed out ({exc})", retryable=True)
+        return AdapterError(f"Gemini request timed out ({exc})", retryable=True, timeout=True)
     return AdapterError(f"Gemini transport error: {type(exc).__name__}: {exc}", retryable=True)
 
 
@@ -128,12 +141,51 @@ class GeminiAdapter:
                  client_factory: Callable[..., Any] | None = None) -> None:
         self.settings = settings
         self.client = client if client is not None else _make_client(settings, client_factory)
-        self._config = _config(settings)  # built once, reused by every request
+        self._config = None  # built once the thinking setting is known, then reused by every request
+        if settings.thinking_level != "lowest":
+            self._config = _config(settings, settings.thinking_level)
         self.invalid = 0  # malformed function calls skipped so far
+
+    async def resolve_thinking(self) -> str:
+        """The thinking setting requests use: fixed by the settings, or the lowest the model accepts."""
+        from google.genai import errors, types
+        if self.settings.thinking_level != "lowest":
+            return self.settings.thinking_level
+        model = self.settings.model
+        if model in _LOWEST:
+            return _LOWEST[model]
+        for setting in LOWEST_ORDER:
+            try:
+                async with asyncio.timeout(self.settings.first_chunk_timeout_s):
+                    await self.client.aio.models.generate_content(
+                        model=model, contents="Reply OK.",
+                        config=types.GenerateContentConfig(thinking_config=thinking_config(setting),
+                                                           max_output_tokens=16))
+            except errors.ClientError as exc:
+                if exc.code == 400:
+                    log.info("%s does not accept thinking %r", model, setting)
+                    continue
+                log.warning("could not probe thinking for %s (%s); using 'low' for now", model, exc)
+                return "low"
+            except Exception as exc:  # busy, timed out, offline: decide next time
+                log.warning("could not probe thinking for %s (%s: %s); using 'low' for now",
+                            model, type(exc).__name__, exc)
+                return "low"
+            _LOWEST[model] = setting
+            log.info("%s: lowest thinking setting is %r", model, setting)
+            return setting
+        _LOWEST[model] = "low"
+        return "low"
 
     async def stream_actions(self, jpeg: bytes, turn_text: str, frame_id: int, intent_version: int,
                              screen_wh: tuple[int, int]) -> AsyncIterator[StreamItem]:
         from google.genai import errors, types
+        config = self._config
+        if config is None:
+            thinking = await self.resolve_thinking()
+            config = _config(self.settings, thinking)
+            if self.settings.model in _LOWEST:
+                self._config = config  # definitive: keep it
         contents = [types.Content(role="user", parts=[
             types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"),
             types.Part.from_text(text=turn_text),
@@ -145,14 +197,14 @@ class GeminiAdapter:
             try:
                 async with asyncio.timeout(self.settings.first_chunk_timeout_s):
                     stream = await self.client.aio.models.generate_content_stream(
-                        model=self.settings.model, contents=contents, config=self._config)
+                        model=self.settings.model, contents=contents, config=config)
                     iterator = stream.__aiter__()
                     chunk = await iterator.__anext__()
             except StopAsyncIteration:
                 chunk = None
             except (asyncio.TimeoutError, TimeoutError):
                 raise AdapterError(f"no response within {self.settings.first_chunk_timeout_s:.0f} s "
-                                   "(timed out)", retryable=True) from None
+                                   "(timed out)", retryable=True, timeout=True) from None
             first_at = time.perf_counter()
             yield FirstChunk(first_at)
             while chunk is not None:

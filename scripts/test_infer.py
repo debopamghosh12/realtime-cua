@@ -146,10 +146,11 @@ async def main(args: argparse.Namespace) -> int:
     try:
         frame = take_screenshot(args.width)
         jpeg, screen = encode_frame(frame)
+        adapter = GeminiAdapter(settings)
+        thinking = await adapter.resolve_thinking()
         say(f"Screenshot {screen[0]}x{screen[1]}, sent as {frame.model_image().shape[1]}x"
             f"{frame.model_image().shape[0]} JPEG ({len(jpeg) // 1024} KB). Model {settings.model}, "
-            f"thinking {settings.thinking_level}. Dry run: nothing is executed. Esc stops.")
-        adapter = GeminiAdapter(settings)
+            f"thinking {thinking}. Dry run: nothing is executed. Esc stops.")
         reports = []
         for n, text in enumerate(args.instructions or SAMPLES, start=1):
             if ks.killed:
@@ -170,7 +171,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("instructions", nargs="*", help=f"instructions (default: {SAMPLES})")
     parser.add_argument("--model", help="override GEMINI_MODEL (default gemini-3.8-flash)")
-    parser.add_argument("--thinking", choices=["low", "medium", "high"], help="override GEMINI_THINKING_LEVEL")
+    parser.add_argument("--thinking", choices=["lowest", "off", "minimal", "low", "medium", "high"],
+                        help="override GEMINI_THINKING_LEVEL (default lowest)")
     parser.add_argument("--width", type=int, default=1280, help="screenshot width sent to the model")
     parser.add_argument("--timeout", type=float, default=600.0, help="seconds to wait per instruction")
     parser.add_argument("--first-chunk-timeout", type=float,

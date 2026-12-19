@@ -58,7 +58,8 @@ class FakeClient:
         self.aio = type("Aio", (), {"models": models})()
 
 
-SETTINGS = GeminiSettings(api_key="test-key")
+SETTINGS = GeminiSettings(api_key="test-key", thinking_level="low")  # fixed: no thinking probe
+LOWEST = GeminiSettings(api_key="k")  # default: probe for the lowest thinking setting
 
 
 def adapter_with(models, settings=SETTINGS):
@@ -90,14 +91,14 @@ def test_settings_defaults_and_env(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     s = GeminiSettings.from_env(dotenv=False)
-    assert (s.api_key, s.model, s.thinking_level) == ("k", "gemini-3.5-flash-lite", "low")
+    assert (s.api_key, s.model, s.thinking_level) == ("k", "gemini-3.5-flash-lite", "lowest")
     d = GeminiSettings(api_key="k")
-    assert (d.model, d.thinking_level, d.temperature) == ("gemini-3.8-flash", "low", 0.1)
+    assert (d.model, d.thinking_level, d.temperature) == ("gemini-3.8-flash", "lowest", 0.1)
 
 
-def test_settings_reject_minimal_thinking():
-    with pytest.raises(ValueError):
-        GeminiSettings(api_key="k", thinking_level="minimal")
+def test_settings_accept_every_thinking_setting_a_model_might_take():
+    for level in ("lowest", "off", "minimal", "low", "medium", "high"):
+        assert GeminiSettings(api_key="k", thinking_level=level).thinking_level == level
 
 
 def test_settings_need_a_key(monkeypatch):
@@ -253,3 +254,94 @@ async def test_network_error_is_retryable():
     with pytest.raises(AdapterError) as e:
         await collect(adapter_with(FakeModels(error=ConnectionError("reset"))))
     assert e.value.retryable
+
+
+# ---------- thinking: lowest setting each model accepts ----------
+
+from realtime_cua.adapters import gemini as gemini_module  # noqa: E402
+
+
+class ProbeModels(FakeModels):
+    """generate_content accepts only some thinking settings, like the real models."""
+
+    def __init__(self, accepts, chunks=()):
+        super().__init__(chunks)
+        self.accepts, self.probes = accepts, []
+
+    async def generate_content(self, *, model, contents, config):
+        tc = config.thinking_config
+        setting = "off" if tc.thinking_budget == 0 else tc.thinking_level.value.lower()
+        self.probes.append((model, setting))
+        if setting not in self.accepts:
+            raise api_error(errors.ClientError, 400, "INVALID_ARGUMENT")
+        return types.GenerateContentResponse.model_validate({"candidates": []})
+
+
+@pytest.fixture(autouse=True)
+def fresh_thinking_cache():
+    gemini_module._LOWEST.clear()
+    yield
+    gemini_module._LOWEST.clear()
+
+
+def test_thinking_config_for_each_setting():
+    assert gemini_module.thinking_config("off").thinking_budget == 0
+    assert gemini_module.thinking_config("minimal").thinking_level.value.lower() == "minimal"
+    assert gemini_module.thinking_config("low").thinking_level.value.lower() == "low"
+    with pytest.raises(ValueError):
+        GeminiSettings(api_key="k", thinking_level="none")
+
+
+def test_default_thinking_is_the_lowest_the_model_accepts():
+    assert GeminiSettings(api_key="k").thinking_level == "lowest"
+
+
+@pytest.mark.parametrize("accepts,expected", [({"off", "minimal", "low"}, "off"),
+                                              ({"minimal", "low"}, "minimal"), ({"low", "high"}, "low")])
+async def test_lowest_thinking_is_found_by_trying_off_then_minimal_then_low(accepts, expected):
+    models = ProbeModels(accepts, recorded_chunks())
+    a = adapter_with(models, LOWEST)
+    assert await a.resolve_thinking() == expected
+    await collect(a)
+    cfg = models.requests[0]["config"]
+    assert (cfg.thinking_config.thinking_budget == 0) if expected == "off" else \
+        cfg.thinking_config.thinking_level.value.lower() == expected
+
+
+async def test_lowest_thinking_is_probed_once_per_model():
+    models = ProbeModels({"low"}, recorded_chunks())
+    a, b = adapter_with(models, LOWEST), adapter_with(models, LOWEST)
+    await a.resolve_thinking()
+    await b.resolve_thinking()
+    assert models.probes == [("gemini-3.8-flash", "off"), ("gemini-3.8-flash", "minimal"), ("gemini-3.8-flash", "low")]
+
+
+async def test_fixed_thinking_setting_is_never_probed():
+    models = ProbeModels({"off"}, recorded_chunks())
+    a = adapter_with(models, GeminiSettings(api_key="k", thinking_level="medium"))
+    assert await a.resolve_thinking() == "medium" and models.probes == []
+
+
+async def test_probe_failure_that_is_not_a_rejection_falls_back_to_low_without_caching():
+    class Busy(ProbeModels):
+        async def generate_content(self, **kw):
+            self.probes.append("x")
+            raise api_error(errors.ServerError, 503, "UNAVAILABLE")
+
+    models = Busy(set())
+    a = adapter_with(models, LOWEST)
+    assert await a.resolve_thinking() == "low"
+    assert "gemini-3.8-flash" not in gemini_module._LOWEST  # tried again next time
+
+
+async def test_stream_resolves_thinking_before_the_first_request():
+    models = ProbeModels({"minimal", "low"}, recorded_chunks())
+    await collect(adapter_with(models, LOWEST))
+    assert models.probes[-1] == ("gemini-3.8-flash", "minimal")
+    assert models.requests[0]["config"].thinking_config.thinking_level.value.lower() == "minimal"
+
+
+async def test_system_prompt_is_a_setting():
+    models = FakeModels(recorded_chunks())
+    await collect(adapter_with(models, GeminiSettings(api_key="k", thinking_level="low", system_prompt="P")))
+    assert models.requests[0]["config"].system_instruction == "P"

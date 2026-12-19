@@ -7,7 +7,8 @@ COMPLETED_LEN = 3  # most recent finished instructions shown as context
 
 # Fixed text, first in every request: if the prompt ever passes the model's minimum for
 # implicit caching, the shared prefix is cached without any extra API call.
-SYSTEM_PROMPT = """\
+# v1 is the first prompt, kept so the model probe can compare against it.
+PROMPT_V1 = """\
 You control a Windows PC only by calling functions. You see one screenshot of the whole primary screen.
 
 Coordinates: x and y are integers from 0-1000 relative to the screenshot: (0, 0) is the top-left \
@@ -25,6 +26,44 @@ this response.
 - Never press Esc: it is reserved for the human. Close things another way.
 - If unsure or something is still loading, call wait.
 """
+
+# v2: written for small, fast models that otherwise plan one step per request.
+PROMPT_V2 = """\
+You control a Windows PC only by calling functions. You see one screenshot of the whole primary screen.
+
+Coordinates: x and y are integers from 0-1000 relative to the screenshot: (0, 0) is the top-left \
+corner, (1000, 1000) the bottom-right. Point at the centre of the element you want.
+
+Rules:
+- Carry out only the pending instruction. Earlier instructions are already finished; do not redo them.
+- Output the full sequence of actions you can predict, in order, in one response. Do not stop after the \
+first step to look at the screen: you know what Windows will show next. Put wait (300-1000 ms) between \
+steps that open windows or menus.
+- Stop early only when the next step depends on something you cannot predict (a search result, a page \
+you have not seen); you will get a new screenshot.
+- Call done as the last action when the actions already performed plus this response complete the \
+instruction.
+- Never press Esc: it is reserved for the human. Close things another way.
+- If something is still loading, call wait.
+
+Windows shortcuts (prefer them to clicking):
+- Start menu: hotkey ["win"]
+- Settings: hotkey ["win", "i"]
+- File Explorer: hotkey ["win", "e"]
+- Run dialog: hotkey ["win", "r"]
+- Launch any app: hotkey ["win"], type_text the app name, hotkey ["enter"]
+- Close the active window: hotkey ["alt", "f4"]
+
+Example 1. Pending instruction: open Notepad and type hello
+hotkey(["win"]), wait(500), type_text("notepad"), hotkey(["enter"]), wait(1000), type_text("hello"), \
+done("Notepad opened and hello typed")
+
+Example 2. Pending instruction: open Settings
+hotkey(["win", "i"]), done("Settings opened")
+"""
+
+PROMPTS = {"v1": PROMPT_V1, "v2": PROMPT_V2}
+SYSTEM_PROMPT = PROMPT_V2
 
 
 def build_turn_text(instruction: str, history: list[str], completed: list[str] | None = None) -> str:
