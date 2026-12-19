@@ -97,7 +97,7 @@ class IntentTracker:
     as "<previous text> <new text>", only when all of these hold:
 
     * the previous instruction came from the utterance just before this one (nothing
-      newer replaced it), and
+      newer replaced it) and the agent has not finished it (``Intent.done``), and
     * either this utterance started within ``merge_s`` (default 0.7 s) of the end of
       the previous one, or it starts with a continuation or correction word ("and",
       "then", "no", "actually", ...) and started within ``continuation_window_s``
@@ -153,7 +153,8 @@ class IntentTracker:
         if not u.has_intent:
             words = normalize(text).split()
             starter = words[0] in CONTINUATION_WORDS or any(words[:len(m)] == m for m in CORRECTION_MARKERS)
-            if (starter or u.joined) and u.prev_task is not None and current.task_id == u.prev_task:
+            if ((starter or u.joined) and u.prev_task is not None and current.task_id == u.prev_task
+                    and not current.done):  # a finished instruction is never extended
                 u.base = current.text.strip()
             u.prefix = self._prefix_for(u, text)
             return self._bump(tid, u, u.prefix + text.strip(), ts, final)

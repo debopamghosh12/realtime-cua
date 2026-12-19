@@ -278,3 +278,26 @@ async def test_wait_update_wakes_on_stable():
     await asyncio.sleep(0.01)
     s.mark_stable(version=1)
     assert (await asyncio.wait_for(waiter, 0.1)).stable
+
+
+# ---------- completed instructions ----------
+
+def test_complete_marks_the_current_instruction_done_and_wakes_waiters():
+    s = IntentState()
+    s.set("open notepad", final=True)
+    i = s.complete(version=1)
+    assert i.done and i.text == "open notepad" and i.version == 1 and i.revision == 1
+
+
+def test_complete_ignores_an_older_version():
+    s = IntentState()
+    s.set("a")
+    s.set("b")
+    assert s.complete(version=1) is None and not s.current.done
+
+
+def test_a_new_instruction_is_not_done():
+    s = IntentState()
+    s.set("a")
+    s.complete(1)
+    assert not s.set("b").done

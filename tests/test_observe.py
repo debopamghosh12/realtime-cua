@@ -111,7 +111,7 @@ def test_masked_region_change_is_ignored():
 
 def test_config_defaults():
     c = ObserveConfig()
-    assert (c.target_fps, c.diff_size, c.model_width) == (30, (160, 90), 1280)
+    assert (c.target_fps, c.diff_size, c.model_width) == (30, (160, 90), 960)
 
 
 @pytest.mark.parametrize("kw", [{"target_fps": 0}, {"diff_size": (0, 9)}, {"model_width": 0},
