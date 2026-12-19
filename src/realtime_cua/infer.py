@@ -26,7 +26,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from realtime_cua.actions import Action, describe
+from realtime_cua.actions import PLAN, Action, BlindGuard, describe
 from realtime_cua.adapters.base import AdapterError, FirstChunk, ModelAdapter, RateLimited, Usage
 from realtime_cua.prompts import build_turn_text
 from realtime_cua.state import ActionQueue, Frame, Intent, IntentState, LatestFrame
@@ -52,7 +52,7 @@ class InferConfig:
 
 @dataclass(frozen=True)
 class InferEvent:
-    kind: str  # start | first_token | action | usage | complete | cancelled | dropped | retry | error | gave_up | round_end
+    kind: str  # start | first_token | action | deferred | usage | complete | cancelled | dropped | retry | error | gave_up | round_end
     version: int
     ts: float
     task_id: str | None = None
@@ -229,7 +229,8 @@ class InferLoop:
             self.status = "thinking"
             self.timer.mark(task_id, "infer_start")
             self._emit("start", intent.version, task_id=task_id, round=round_no, frame_id=frame.frame_id)
-            pushed, finished = 0, False
+            pushed, finished, capped = 0, False, False
+            guard = BlindGuard()  # pointer steps after a screen change wait for a fresh frame
             try:
                 async for item in self.adapter.stream_actions(jpeg, turn, frame.frame_id, intent.version, screen):
                     if isinstance(item, FirstChunk):
@@ -239,21 +240,27 @@ class InferLoop:
                         self.tokens = self.tokens + item
                         self._emit("usage", intent.version, task_id=task_id, round=round_no, usage=item)
                     elif isinstance(item, Action):
-                        if finished:
-                            continue  # after done: only reading on for the token counts
-                        if pushed >= budget:
-                            break  # action limit: stop reading this stream
-                        if not self.queue.put(item):
-                            return "failed", pushed  # queue closed (kill switch)
-                        pushed += 1
-                        self._unfinished += 1
-                        self.timer.mark(task_id, "action_ready")
-                        self._emit("action", intent.version, task_id=task_id, round=round_no,
-                                   frame_id=frame.frame_id, action=item)
-                        if item.name == "done":
-                            self._complete(intent, task_id)  # at once; the rest is just usage
-                            finished = True
+                        # a plan is expanded here: each step is queued at once, like a single call
+                        for step in item.args["steps"] if item.name == PLAN else (item,):
+                            if finished or not guard.allow(step):
+                                continue  # after done only usage is read; deferred steps are counted
+                            if pushed >= budget:
+                                capped = True  # action limit: stop reading this stream
+                                break
+                            if not self.queue.put(step):
+                                return "failed", pushed  # queue closed (kill switch)
+                            pushed += 1
+                            self._unfinished += 1
+                            self.timer.mark(task_id, "action_ready")
+                            self._emit("action", intent.version, task_id=task_id, round=round_no,
+                                       frame_id=frame.frame_id, action=step)
+                            if step.name == "done":
+                                self._complete(intent, task_id)  # at once; the rest is just usage
+                                finished = True
+                        if capped:
+                            break
             except AdapterError as exc:
+                self._report_deferred(guard, intent, task_id, round_no, frame)
                 if finished:
                     return "done", pushed
                 if pushed:  # some actions are already queued: never send them twice
@@ -273,7 +280,18 @@ class InferLoop:
                 log.warning("model call failed (%s); retry %d/%d in %.1f s", exc, attempt, cfg.retries, delay)
                 await asyncio.sleep(delay)
                 continue
+            self._report_deferred(guard, intent, task_id, round_no, frame)
             return ("done" if finished else "more"), pushed
+
+    def _report_deferred(self, guard: BlindGuard, intent: Intent, task_id: str, round_no: int,
+                         frame: Frame) -> None:
+        if not guard.deferred:
+            return
+        steps = ", ".join(describe(a) for a in guard.deferred)
+        log.info("deferred to fresh frame: %d steps planned on frame %d after a screen change (%s)",
+                 len(guard.deferred), frame.frame_id, steps)
+        self._emit("deferred", intent.version, task_id=task_id, round=round_no, frame_id=frame.frame_id,
+                   count=len(guard.deferred), message=steps)
 
     def _complete(self, intent: Intent, task_id: str) -> None:
         self.intents.complete(intent.version)

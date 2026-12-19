@@ -20,6 +20,10 @@ MAX_KEYS = 4
 SCROLL_DIRECTIONS = ("up", "down", "left", "right")
 MAX_SCROLL = 20
 MAX_WAIT_MS = 5000
+PLAN = "plan"  # plan(steps=[...]): several of the actions above in one call
+MAX_PLAN_STEPS = 20
+POINTER_ACTIONS = frozenset({"click", "double_click", "scroll"})  # aimed at what the screenshot shows
+SCREEN_NEUTRAL = frozenset({"wait", "done"})  # every other action may change the screen
 # Esc is the human kill switch; an injected Esc must never come from the agent.
 FORBIDDEN_KEYS = frozenset({"esc", "escape"})
 
@@ -56,6 +60,31 @@ FUNCTION_DECLARATIONS: list[dict[str, Any]] = [
     {"name": "done", "description": "The instruction is fully carried out (after the actions above).",
      "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}},
 ]
+
+PLAN_DECLARATION: dict[str, Any] = {
+    "name": PLAN,
+    "description": "Several actions in order, in one call. Each step is one of the other actions: set "
+                   "'action' to its name and give that action's arguments. End with a done step when the "
+                   "steps finish the instruction.",
+    "parameters": {"type": "object", "required": ["steps"], "properties": {"steps": {
+        "type": "array", "minItems": 1, "maxItems": MAX_PLAN_STEPS,
+        "items": {"type": "object", "required": ["action"], "properties": {
+            "action": {"type": "string", "enum": list(ACTION_NAMES)},
+            "x": _POINT["properties"]["x"], "y": _POINT["properties"]["y"],
+            "text": {"type": "string", "maxLength": MAX_TEXT},
+            "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_KEYS},
+            "direction": {"type": "string", "enum": list(SCROLL_DIRECTIONS)},
+            "amount": {"type": "integer", "minimum": 1, "maximum": MAX_SCROLL},
+            "ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS},
+            "reason": {"type": "string"},
+        }},
+    }}},
+}
+
+
+def declarations(use_plan: bool) -> list[dict[str, Any]]:
+    """The tools sent to the model: the actions, plus plan() when enabled."""
+    return FUNCTION_DECLARATIONS + ([PLAN_DECLARATION] if use_plan else [])
 
 
 class ActionError(ValueError):
@@ -141,7 +170,13 @@ def _validate(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 def parse_action(name: str, args: dict[str, Any] | None, frame_id: int, intent_version: int,
                  call_id: str | None = None, screen_wh: tuple[int, int] | None = None) -> Action:
-    """Validate a function call; raises ``ActionError`` for anything not exactly allowed."""
+    """Validate a function call; raises ``ActionError`` for anything not exactly allowed.
+
+    A plan comes back as ``Action("plan", {"steps": (Action, ...)})``, every step validated
+    like a single call and tagged with the plan's frame and version.
+    """
+    if name == PLAN:
+        return _parse_plan(args, frame_id, intent_version, call_id, screen_wh)
     if name not in ACTION_NAMES:
         raise ActionError(f"unknown action {name!r}")
     if args is None and name != "done":
@@ -157,9 +192,56 @@ def parse_action(name: str, args: dict[str, Any] | None, frame_id: int, intent_v
     return Action(name, clean, frame_id, intent_version, call_id, pixel)
 
 
+def _parse_plan(args: Any, frame_id: int, intent_version: int, call_id: str | None,
+                screen_wh: tuple[int, int] | None) -> Action:
+    if not isinstance(args, dict) or set(args) != {"steps"}:
+        raise ActionError(f"plan takes exactly one argument, steps; got {args!r}")
+    raw = args["steps"]
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_PLAN_STEPS:
+        raise ActionError(f"steps must be a list of 1-{MAX_PLAN_STEPS} actions")
+    steps = []
+    for i, step in enumerate(raw):
+        if not isinstance(step, dict) or "action" not in step:
+            raise ActionError(f"plan step {i} has no action: {step!r}")
+        name = step["action"]
+        if name not in ACTION_NAMES:  # no nested plans
+            raise ActionError(f"plan step {i}: unknown action {name!r}")
+        step_args = {k: v for k, v in step.items() if k != "action" and v is not None}
+        try:
+            steps.append(parse_action(name, step_args, frame_id, intent_version, call_id, screen_wh))
+        except ActionError as exc:
+            raise ActionError(f"plan step {i}: {exc}") from None
+    return Action(PLAN, {"steps": tuple(steps)}, frame_id, intent_version, call_id)
+
+
+class BlindGuard:
+    """Which actions of one response may run on the frame they were planned on.
+
+    Keyboard steps (hotkey, type_text, wait) may run blind. A pointer step (click,
+    double_click, scroll) is aimed at the screenshot, so once an earlier step of the same
+    response may have changed the screen its coordinates are stale: that step and every
+    step after it (they may depend on it) are deferred to the next request, which plans
+    them on a fresh frame.
+    """
+
+    def __init__(self) -> None:
+        self.changed = False
+        self.deferred: list[Action] = []
+
+    def allow(self, action: Action) -> bool:
+        if self.deferred or (self.changed and action.name in POINTER_ACTIONS):
+            self.deferred.append(action)
+            return False
+        if action.name not in SCREEN_NEUTRAL:
+            self.changed = True
+        return True
+
+
 def describe(action: Action) -> str:
     """Short form for history, logs and the UI: click(512,300), type_text("hi")."""
     a = action.args
+    if action.name == PLAN:
+        return f"plan({len(a['steps'])} steps)"
     if action.name in ("click", "double_click"):
         return f"{action.name}({a['x']},{a['y']})"
     if action.name == "type_text":

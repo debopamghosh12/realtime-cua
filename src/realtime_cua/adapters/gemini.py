@@ -22,9 +22,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
 
-from realtime_cua.actions import FUNCTION_DECLARATIONS, ActionError, parse_action
+from realtime_cua.actions import ActionError, declarations, parse_action
 from realtime_cua.adapters.base import AdapterError, FirstChunk, RateLimited, StreamItem, Usage
-from realtime_cua.prompts import SYSTEM_PROMPT
+from realtime_cua.prompts import PROMPTS, SYSTEM_PROMPT
 
 log = logging.getLogger(__name__)
 
@@ -46,10 +46,12 @@ def thinking_config(setting: str):
 @dataclass(frozen=True)
 class GeminiSettings:
     api_key: str
-    model: str = "gemini-3.8-flash"
-    thinking_level: str = "lowest"  # see THINKING_LEVELS
+    # chosen from the model probe (scripts/probe_models.py, 2026-12-19): ~1 s to first action
+    model: str = "gemini-3.5-flash-lite"
+    thinking_level: str = "minimal"  # the lowest gemini-3.5-flash-lite accepts; see THINKING_LEVELS
     temperature: float = 0.1
     system_prompt: str = SYSTEM_PROMPT
+    use_plan: bool = True  # offer plan(steps=[...]); the system prompt must describe it
     timeout_s: float = 60.0  # whole HTTP request
     first_chunk_timeout_s: float = 30.0  # nothing back at all after this long: give up and retry
 
@@ -66,8 +68,10 @@ class GeminiSettings:
         key = os.environ.get("GEMINI_API_KEY", "").strip()
         if not key or key == "your-gemini-api-key-here":
             raise ValueError("GEMINI_API_KEY is not set (put it in .env)")
+        use_plan = os.environ.get("GEMINI_USE_PLAN", "1").strip().lower() not in ("0", "false", "no", "off")
         return cls(api_key=key, model=os.environ.get("GEMINI_MODEL", cls.model),
-                   thinking_level=os.environ.get("GEMINI_THINKING_LEVEL", cls.thinking_level))
+                   thinking_level=os.environ.get("GEMINI_THINKING_LEVEL", cls.thinking_level),
+                   use_plan=use_plan, system_prompt=SYSTEM_PROMPT if use_plan else PROMPTS["v2"])
 
 
 def _make_client(settings: GeminiSettings, factory: Callable[..., Any] | None):
@@ -87,7 +91,7 @@ def _config(settings: GeminiSettings, thinking: str):
     tools = [types.Tool(function_declarations=[
         types.FunctionDeclaration(name=d["name"], description=d["description"],
                                   parameters_json_schema=d["parameters"])
-        for d in FUNCTION_DECLARATIONS])]
+        for d in declarations(settings.use_plan)])]
     return types.GenerateContentConfig(
         system_instruction=settings.system_prompt,
         temperature=settings.temperature,

@@ -6,7 +6,7 @@ three instructions several times with the same screenshot, straight to the adapt
 (429/503/timeouts) and whether the first actions are the expected ones:
 
     open the Start menu           -> hotkey(win)
-    open Notepad and type hello   -> hotkey(win), then type_text("notepad")
+    open Notepad and type hello   -> hotkey(win) or hotkey(win+r), then type_text("notepad")
     open Settings                 -> hotkey(win+i)
 
 "full plan" also needs the rest of the sequence in the same response (enter and "hello"
@@ -15,6 +15,10 @@ for Notepad). Configurations:
     before   prompt v1, thinking "low", 1280x720
     after    prompt v2, lowest thinking the model accepts, 1280x720
     sizes    prompt v2, lowest thinking, 960x540 and 768x432
+    noplan   prompt v2, thinking minimal, 960x540, single actions only
+    plan     prompt v3, thinking minimal, 960x540, with plan(steps=[...])
+
+A plan is judged on its steps.
 
 Rows go to results/model_probe.csv (appended), a table is printed per configuration.
 
@@ -44,10 +48,12 @@ from realtime_cua.prompts import PROMPTS, build_turn_text
 
 INSTRUCTIONS = ("open the Start menu", "open Notepad and type hello", "open Settings")
 SIZES = {"1280": (1280, 720), "960": (960, 540), "768": (768, 432)}
-CONFIGS = {  # name -> list of (label, prompt, thinking, width)
-    "before": [("before", "v1", "low", 1280)],
-    "after": [("after", "v2", "lowest", 1280)],
-    "sizes": [("after", "v2", "lowest", 960), ("after", "v2", "lowest", 768)],
+CONFIGS = {  # name -> list of (label, prompt, thinking, width, use_plan)
+    "before": [("before", "v1", "low", 1280, False)],
+    "after": [("after", "v2", "lowest", 1280, False)],
+    "sizes": [("after", "v2", "lowest", 960, False), ("after", "v2", "lowest", 768, False)],
+    "noplan": [("noplan", "v2", "minimal", 960, False)],
+    "plan": [("plan", "v3", "minimal", 960, True)],
 }
 ABANDON_AFTER = 3  # consecutive failures before a model is skipped for the rest of a configuration
 EXCLUDE = ("image", "omni", "live", "tts", "audio", "embedding", "thinking-exp", "native")
@@ -86,8 +92,8 @@ def first_actions_correct(instruction: str, actions: list[Action]) -> bool:
     s = _steps(actions) + [None, None]
     if instruction == INSTRUCTIONS[0]:
         return _is_hotkey(s[0], "win")
-    if instruction == INSTRUCTIONS[1]:
-        return _is_hotkey(s[0], "win") and _types(s[1], "notepad")
+    if instruction == INSTRUCTIONS[1]:  # Start menu search or the Run dialog
+        return (_is_hotkey(s[0], "win") or _is_hotkey(s[0], "win", "r")) and _types(s[1], "notepad")
     if instruction == INSTRUCTIONS[2]:
         return _is_hotkey(s[0], "win", "i")
     raise ValueError(instruction)
@@ -143,9 +149,10 @@ def encode_at(image: np.ndarray, width: int, quality: int = 70) -> bytes:
 
 
 async def one_call(adapter, jpeg: bytes, screen_wh: tuple[int, int], instruction: str,
-                   timeout_s: float) -> tuple[list[Action], float | None, float | None]:
-    """One request. Returns (actions, ms to first token, ms to first action)."""
+                   timeout_s: float) -> tuple[list[Action], float | None, float | None, list[str]]:
+    """One request. Returns (actions with plans expanded, ms to first token, ms to first action, calls)."""
     actions: list[Action] = []
+    calls: list[str] = []
     t0 = time.perf_counter()
     first_token = first_action = None
     async with asyncio.timeout(timeout_s):
@@ -156,15 +163,25 @@ async def one_call(adapter, jpeg: bytes, screen_wh: tuple[int, int], instruction
             elif isinstance(item, Action):
                 if first_action is None:
                     first_action = now
-                actions.append(item)
-    return actions, first_token, first_action
+                if item.name == "plan":
+                    actions.extend(item.args["steps"])
+                    calls.append("plan[" + "; ".join(describe(a) for a in item.args["steps"]) + "]")
+                else:
+                    actions.append(item)
+                    calls.append(describe(item))
+    return actions, first_token, first_action, calls
 
 
 async def run_model(model: str, adapter, jpeg: bytes, screen_wh: tuple[int, int], reps: int, label: str,
                     prompt: str, width: int, height: int, thinking: str, timeout_s: float = 60.0,
-                    out=None) -> list[dict]:
-    """Every instruction ``reps`` times on one model; a model failing 3 times in a row is skipped."""
+                    out=None, min_interval_s: float = 0.0) -> list[dict]:
+    """Every instruction ``reps`` times on one model; a model failing 3 times in a row is skipped.
+
+    Calls start at least ``min_interval_s`` apart (free-tier keys allow ~15 requests a
+    minute per model); the spacing is not part of the measured times.
+    """
     rows, failures_in_a_row = [], 0
+    last_start: float | None = None
     for rep in range(1, reps + 1):
         for instruction in INSTRUCTIONS:
             row = dict(label=label, prompt=prompt, model=model, width=width, height=height, thinking=thinking,
@@ -174,8 +191,12 @@ async def run_model(model: str, adapter, jpeg: bytes, screen_wh: tuple[int, int]
                 row.update(status="skipped", error=f"{ABANDON_AFTER} failures in a row")
                 rows.append(row)
                 continue
+            if last_start is not None:
+                await asyncio.sleep(max(0.0, last_start + min_interval_s - time.perf_counter()))
+            last_start = time.perf_counter()
             try:
-                actions, first_token, first_action = await one_call(adapter, jpeg, screen_wh, instruction, timeout_s)
+                actions, first_token, first_action, calls = await one_call(adapter, jpeg, screen_wh, instruction,
+                                                                           timeout_s)
             except Exception as exc:  # recorded, never fatal
                 failures_in_a_row += 1
                 row.update(status=classify(exc), error=str(exc)[:200])
@@ -184,7 +205,7 @@ async def run_model(model: str, adapter, jpeg: bytes, screen_wh: tuple[int, int]
                 row.update(first_token_ms=first_token, first_action_ms=first_action,
                            correct=first_actions_correct(instruction, actions),
                            full_plan=full_plan(instruction, actions), n_actions=len(actions),
-                           actions="; ".join(describe(a) for a in actions))
+                           actions="; ".join(calls))
             rows.append(row)
             if out:
                 ms = f"{row['first_action_ms']:.0f} ms" if row["first_action_ms"] is not None else row["status"]
@@ -266,20 +287,23 @@ async def main(args: argparse.Namespace) -> int:
     limit = asyncio.Semaphore(args.parallel)
     tables = []
     for config in args.configs:
-        for label, prompt, thinking, width in CONFIGS[config]:
+        for label, prompt, thinking, width, use_plan in CONFIGS[config]:
             w, h = SIZES[str(width)]
             jpeg = encode_at(image, w)
-            say(f"\n=== {label}: prompt {prompt}, thinking {thinking}, {w}x{h} ({len(jpeg) // 1024} KB) ===")
+            say(f"\n=== {label}: prompt {prompt}, thinking {thinking}, {w}x{h} ({len(jpeg) // 1024} KB), "
+                f"plan() {'on' if use_plan else 'off'} ===")
 
             async def probe(model: str) -> list[dict]:
                 async with limit:
-                    settings = dataclasses.replace(base, model=model, system_prompt=PROMPTS[prompt],
+                    settings = dataclasses.replace(base, model=model, system_prompt=PROMPTS[prompt], use_plan=use_plan,
                                                    thinking_level=thinking, first_chunk_timeout_s=args.timeout,
                                                    timeout_s=args.timeout + 10)
                     adapter = GeminiAdapter(settings, client=client)
                     used = await adapter.resolve_thinking()
+                    if used != thinking:
+                        await asyncio.sleep(args.min_interval)  # the thinking check was a request too
                     return await run_model(model, adapter, jpeg, screen_wh, args.reps, label, prompt, w, h, used,
-                                           timeout_s=args.timeout, out=say)
+                                           timeout_s=args.timeout, out=say, min_interval_s=args.min_interval)
 
             results = await asyncio.gather(*(probe(m) for m in models))
             rows = [r for rs in results for r in rs]
@@ -296,10 +320,12 @@ async def main(args: argparse.Namespace) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--models", nargs="+", help="models to probe (default: every Flash/Flash-Lite model listed)")
-    parser.add_argument("--configs", nargs="+", choices=list(CONFIGS), default=list(CONFIGS))
+    parser.add_argument("--configs", nargs="+", choices=list(CONFIGS), default=["noplan", "plan"])
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=60.0, help="seconds per call before it counts as a timeout")
     parser.add_argument("--parallel", type=int, default=4, help="models probed at the same time")
+    parser.add_argument("--min-interval", type=float, default=6.0,
+                        help="seconds between calls to one model (free tier: 15 requests/minute; default 6)")
     parser.add_argument("--screenshot", help="use this image instead of capturing the screen")
     parser.add_argument("--out", default="results/model_probe.csv")
     parser.add_argument("--append", action="store_true", help="append to the CSV instead of starting it fresh")

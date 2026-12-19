@@ -1,3 +1,4 @@
+import dataclasses
 import asyncio
 import json
 import logging
@@ -9,6 +10,7 @@ from google.genai import errors, types
 from realtime_cua.actions import Action
 from realtime_cua.adapters.base import AdapterError, FirstChunk, RateLimited, Usage
 from realtime_cua.adapters.fake import FakeAdapter
+from realtime_cua.prompts import PROMPTS
 from realtime_cua.adapters.gemini import GeminiAdapter, GeminiSettings
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -58,8 +60,9 @@ class FakeClient:
         self.aio = type("Aio", (), {"models": models})()
 
 
-SETTINGS = GeminiSettings(api_key="test-key", thinking_level="low")  # fixed: no thinking probe
-LOWEST = GeminiSettings(api_key="k")  # default: probe for the lowest thinking setting
+# model pinned so the request tests do not depend on the default; plan off = the seven actions
+SETTINGS = GeminiSettings(api_key="test-key", model="gemini-3.8-flash", thinking_level="low", use_plan=False)
+LOWEST = GeminiSettings(api_key="k", model="gemini-3.8-flash", thinking_level="lowest")  # probes thinking
 
 
 def adapter_with(models, settings=SETTINGS):
@@ -91,9 +94,18 @@ def test_settings_defaults_and_env(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     s = GeminiSettings.from_env(dotenv=False)
-    assert (s.api_key, s.model, s.thinking_level) == ("k", "gemini-3.5-flash-lite", "lowest")
+    assert (s.api_key, s.model, s.thinking_level) == ("k", "gemini-3.5-flash-lite", "minimal")
     d = GeminiSettings(api_key="k")
-    assert (d.model, d.thinking_level, d.temperature) == ("gemini-3.8-flash", "lowest", 0.1)
+    assert (d.model, d.thinking_level, d.temperature, d.use_plan) == ("gemini-3.5-flash-lite", "minimal", 0.1, True)
+    assert d.system_prompt == PROMPTS["v3"]
+
+
+def test_env_can_turn_plan_off_and_pick_thinking(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setenv("GEMINI_USE_PLAN", "0")
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "lowest")
+    s = GeminiSettings.from_env(dotenv=False)
+    assert (s.use_plan, s.thinking_level) == (False, "lowest")
 
 
 def test_settings_accept_every_thinking_setting_a_model_might_take():
@@ -292,8 +304,8 @@ def test_thinking_config_for_each_setting():
         GeminiSettings(api_key="k", thinking_level="none")
 
 
-def test_default_thinking_is_the_lowest_the_model_accepts():
-    assert GeminiSettings(api_key="k").thinking_level == "lowest"
+def test_default_thinking_is_minimal():
+    assert GeminiSettings(api_key="k").thinking_level == "minimal"
 
 
 @pytest.mark.parametrize("accepts,expected", [({"off", "minimal", "low"}, "off"),
@@ -345,3 +357,27 @@ async def test_system_prompt_is_a_setting():
     models = FakeModels(recorded_chunks())
     await collect(adapter_with(models, GeminiSettings(api_key="k", thinking_level="low", system_prompt="P")))
     assert models.requests[0]["config"].system_instruction == "P"
+
+
+# ---------- plan(steps) ----------
+
+async def test_plan_tool_is_sent_when_enabled():
+    models = FakeModels(recorded_chunks())
+    await collect(adapter_with(models, dataclasses.replace(SETTINGS, use_plan=True)))
+    names = [f.name for f in models.requests[0]["config"].tools[0].function_declarations]
+    assert names[-1] == "plan" and len(names) == 8
+
+
+async def test_a_streamed_plan_call_becomes_one_plan_action_with_validated_steps():
+    steps = [{"action": "hotkey", "keys": ["win", "i"]}, {"action": "done", "reason": "ok"}]
+    out = await collect(adapter_with(FakeModels([chunk(call("plan", {"steps": steps}))]),
+                                     dataclasses.replace(SETTINGS, use_plan=True)))
+    (plan,) = [x for x in out if isinstance(x, Action)]
+    assert plan.name == "plan" and [s.name for s in plan.args["steps"]] == ["hotkey", "done"]
+
+
+async def test_an_invalid_plan_is_skipped_like_any_malformed_call():
+    a = adapter_with(FakeModels([chunk(call("plan", {"steps": [{"action": "fly"}]}))]),
+                     dataclasses.replace(SETTINGS, use_plan=True))
+    out = await collect(a)
+    assert not [x for x in out if isinstance(x, Action)] and a.invalid == 1

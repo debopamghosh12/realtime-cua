@@ -37,7 +37,7 @@ class ObserveConfig:
     diff_size: tuple[int, int] = (160, 90)  # (width, height) of the grayscale change-detection copy
     pixel_delta: int = 12  # a cell counts as changed if its gray value moved by more than this
     min_changed_fraction: float = 0.001  # publish when more than this fraction of cells changed
-    model_width: int = 1280  # width of the image the model receives (aspect kept, never upscaled)
+    model_width: int = 960  # width of the image the model receives (aspect kept, never upscaled); model probe: 960x540
     mask: tuple[Rect, ...] = ()  # regions ignored by change detection (e.g. the overlay bar)
 
     def __post_init__(self) -> None:

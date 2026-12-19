@@ -52,3 +52,36 @@ async def test_errors_are_printed_not_raised(infer_script):
 
 def test_defaults_to_three_sample_instructions(infer_script):
     assert len(infer_script.SAMPLES) == 3 and infer_script.parse_args([]).instructions == []
+
+
+async def test_until_done_keeps_asking_with_pretend_execution_and_counts_requests(infer_script):
+    adapter = FakeAdapter([[("hotkey", {"keys": ["win"]})], [0.01, ("type_text", {"text": "notepad"})],
+                           [("done", {"reason": "ok"})]])
+    lines = []
+    report = await infer_script.run_instruction("open notepad", screen(), adapter, out=lines.append,
+                                                until_done=True, settle_s=0.01)
+    assert report.requests == 3 and report.completed
+    assert "hotkey(win)" in adapter.calls[1] and 'type_text("notepad")' in adapter.calls[2]  # history grows
+    assert report.total_ms >= report.model_ms > 0
+    text = "\n".join(lines)
+    assert "finished in 3 requests" in text and "total" in text
+
+
+async def test_until_done_reports_when_the_model_never_finishes(infer_script):
+    adapter = FakeAdapter([[("wait", {"ms": 1})]] * 10)
+    report = await infer_script.run_instruction("x", screen(), adapter, out=lambda s: None, until_done=True,
+                                                settle_s=0.0, max_rounds=3)
+    assert report.requests == 3 and not report.completed
+
+
+def test_defaults_to_960_wide_screenshots(infer_script):
+    assert infer_script.parse_args([]).width == 960
+
+
+async def test_until_done_time_to_first_token_is_the_first_requests(infer_script):
+    report = infer_script.Report(out=lambda s: None, until_done=True)
+    from realtime_cua.infer import InferEvent
+    for kind, ts in [("start", 0.0), ("first_token", 0.1), ("round_end", 0.2), ("start", 0.5),
+                     ("first_token", 1.5)]:
+        report(InferEvent(kind, 1, ts))
+    assert round(report.first_token_ms) == 100

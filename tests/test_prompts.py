@@ -1,3 +1,4 @@
+import pytest
 from realtime_cua.prompts import SYSTEM_PROMPT, build_turn_text
 
 
@@ -32,18 +33,19 @@ def test_history_is_kept_short():
 from realtime_cua.prompts import PROMPTS  # noqa: E402
 
 
-def test_previous_prompt_is_kept_for_comparison_and_v2_is_the_default():
-    assert set(PROMPTS) == {"v1", "v2"} and SYSTEM_PROMPT == PROMPTS["v2"]
-    assert "Windows shortcuts" not in PROMPTS["v1"]
+def test_earlier_prompts_are_kept_for_comparison_and_v3_is_the_default():
+    assert set(PROMPTS) == {"v1", "v2", "v3"} and SYSTEM_PROMPT == PROMPTS["v3"]
+    assert "Windows shortcuts" not in PROMPTS["v1"] and "plan" not in PROMPTS["v2"]
 
 
 def test_v2_asks_for_the_whole_sequence_in_one_response():
-    p = SYSTEM_PROMPT.lower()
+    p = PROMPTS["v2"].lower()
     assert "full sequence" in p and "one response" in p
 
 
-def test_v2_has_the_shortcut_cheat_sheet():
-    p = SYSTEM_PROMPT.lower()
+@pytest.mark.parametrize("version", ["v2", "v3"])
+def test_the_shortcut_cheat_sheet(version):
+    p = PROMPTS[version].lower()
     for line in ['["win", "i"]', "settings", '["win", "e"]', "file explorer", '["win", "r"]', "run",
                  '["alt", "f4"]', "close"]:
         assert line in p, line
@@ -51,12 +53,25 @@ def test_v2_has_the_shortcut_cheat_sheet():
 
 
 def test_v2_has_two_short_examples():
-    assert SYSTEM_PROMPT.count("Example") == 2
-    assert 'type_text("notepad")' in SYSTEM_PROMPT and 'type_text("hello")' in SYSTEM_PROMPT
+    v2 = PROMPTS["v2"]
+    assert v2.count("Example") == 2
+    assert 'type_text("notepad")' in v2 and 'type_text("hello")' in v2
 
 
-def test_v2_keeps_the_rules_and_is_fixed_text():
-    p = SYSTEM_PROMPT.lower()
+@pytest.mark.parametrize("version", ["v2", "v3"])
+def test_rules_are_kept_and_the_prompt_is_fixed_text(version):
+    p = PROMPTS[version].lower()
     for phrase in ["only by calling functions", "0-1000", "never press esc", "done", "wait"]:
         assert phrase in p
-    assert "{" not in SYSTEM_PROMPT.replace('{"', "").replace("{}", "")  # no template slots
+
+
+def test_v3_tells_the_model_to_use_plan_for_several_steps():
+    p = SYSTEM_PROMPT.lower()
+    assert "call plan" in p and "several steps" in p
+    assert "new screenshot" in p and "click" in p  # clicks after a screen change come next request
+
+
+def test_v3_examples_are_plan_calls():
+    assert SYSTEM_PROMPT.count("Example") == 2 and SYSTEM_PROMPT.count("plan(steps=[") == 2
+    assert '{"action": "type_text", "text": "notepad"}' in SYSTEM_PROMPT
+    assert '{"action": "hotkey", "keys": ["win", "i"]}' in SYSTEM_PROMPT

@@ -107,6 +107,11 @@ Tasks 1–2 were built to a revised brief. Later tasks must use these names inst
   - **Thinking:** `GeminiSettings.thinking_level` defaults to `"lowest"`. `GeminiAdapter.resolve_thinking()` tries `off` (`thinking_budget=0`), then `minimal`, then `low` with one small request, and caches the first one the model accepts per process. A probe that fails for another reason (503, timeout) uses `low` without caching. A fixed level (`off|minimal|low|medium|high`) skips the probe.
   - **`AdapterError`** now carries `code` (HTTP status) and `timeout`.
   - **`scripts/probe_models.py`** writes `results/model_probe.csv` (git-ignored). It runs configurations `before` (v1, low, 1280), `after` (v2, lowest, 1280) and `sizes` (v2, lowest, 960 and 768).
+- Defaults and plan() (from the probe, branch `feat/infer-loop`):
+  - **Defaults:** model `gemini-3.5-flash-lite`, thinking `minimal`, model screenshot 960 wide (`ObserveConfig.model_width`, `scripts/test_infer.py --width`). Overrides: `GEMINI_MODEL`, `GEMINI_THINKING_LEVEL` and `GEMINI_USE_PLAN` (see `.env.example`).
+  - **`plan(steps=[{action, ...args}])`** (`actions.PLAN_DECLARATION`, sent when `use_plan`). `parse_action` returns `Action("plan", {"steps": (Action, ...)})`, with every step validated and no nested plans. The infer loop expands it and queues each step at once. Prompt v3 (`SYSTEM_PROMPT`) describes it; v2 is used when `use_plan` is off.
+  - **Blind-step rule** (`actions.BlindGuard`, per response, covering plan steps and separate calls alike): hotkey, type_text and wait may run blind. The first click, double_click or scroll after a step that may change the screen (anything but wait and done) is deferred, together with every later step of that response. The loop logs "deferred to fresh frame" and emits a `deferred` event, and the next request plans those steps on a new frame.
+  - **Probe:** Notepad also accepts `win+r`, then type "notepad". Configurations `noplan` and `plan` at 960. `--min-interval` (default 6 s) spaces calls to one model, because the free tier allows about 15 requests per minute per model.
 
 ---
 

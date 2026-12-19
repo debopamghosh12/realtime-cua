@@ -62,8 +62,46 @@ Example 2. Pending instruction: open Settings
 hotkey(["win", "i"]), done("Settings opened")
 """
 
-PROMPTS = {"v1": PROMPT_V1, "v2": PROMPT_V2}
-SYSTEM_PROMPT = PROMPT_V2
+# v3: v2 plus plan(), so a small model can return the whole sequence as one call.
+PROMPT_V3 = """\
+You control a Windows PC only by calling functions. You see one screenshot of the whole primary screen.
+
+Coordinates: x and y are integers from 0-1000 relative to the screenshot: (0, 0) is the top-left \
+corner, (1000, 1000) the bottom-right. Point at the centre of the element you want.
+
+Rules:
+- Carry out only the pending instruction. Earlier instructions are already finished; do not redo them.
+- When you can predict several steps, call plan once with all of them in order, ending with a done \
+step if they finish the instruction. You know what Windows will show next: do not stop after the first \
+step. Put wait steps (300-1000 ms) where windows or menus open.
+- Clicks and scrolls aim at this screenshot. A click is fine as the first screen-changing step; after a \
+step that changes the screen, end the plan before the next click or scroll: you will get a new \
+screenshot to aim it on.
+- Stop early when the next step depends on something you cannot predict (a search result, a page you \
+have not seen).
+- Never press Esc: it is reserved for the human. Close things another way.
+- If something is still loading, call wait.
+
+Windows shortcuts (prefer them to clicking):
+- Start menu: hotkey ["win"]
+- Settings: hotkey ["win", "i"]
+- File Explorer: hotkey ["win", "e"]
+- Run dialog: hotkey ["win", "r"]
+- Launch any app: hotkey ["win"], type_text the app name, hotkey ["enter"]
+- Close the active window: hotkey ["alt", "f4"]
+
+Example 1. Pending instruction: open Notepad and type hello
+plan(steps=[{"action": "hotkey", "keys": ["win"]}, {"action": "wait", "ms": 500}, \
+{"action": "type_text", "text": "notepad"}, {"action": "hotkey", "keys": ["enter"]}, \
+{"action": "wait", "ms": 1000}, {"action": "type_text", "text": "hello"}, \
+{"action": "done", "reason": "Notepad opened and hello typed"}])
+
+Example 2. Pending instruction: open Settings
+plan(steps=[{"action": "hotkey", "keys": ["win", "i"]}, {"action": "done", "reason": "Settings opened"}])
+"""
+
+PROMPTS = {"v1": PROMPT_V1, "v2": PROMPT_V2, "v3": PROMPT_V3}
+SYSTEM_PROMPT = PROMPT_V3
 
 
 def build_turn_text(instruction: str, history: list[str], completed: list[str] | None = None) -> str:

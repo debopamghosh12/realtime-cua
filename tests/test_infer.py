@@ -181,8 +181,8 @@ async def test_rounds_are_capped():
 
 async def test_actions_per_instruction_are_capped():
     cfg = InferConfig(settle_timeout_s=0.01, poll_s=0.005, max_actions_per_task=4)
-    async with Rig([[("click", {"x": i, "y": i}) for i in range(10)]], config=cfg, execute=False) as r:
-        r.say("click everything")
+    async with Rig([[("type_text", {"text": str(i)}) for i in range(10)]], config=cfg, execute=False) as r:
+        r.say("type everything")
         await until(lambda: "gave_up" in r.kinds())
         assert len(r.queue) == 4
 
@@ -286,3 +286,65 @@ async def test_every_round_ends_with_round_end_after_its_usage_even_when_done():
         await until(lambda: "round_end" in r.kinds())
         k = r.kinds()
         assert k.index("complete") < k.index("usage") < k.index("round_end")
+
+
+# ---------- plan(steps) ----------
+
+def plan(*steps):
+    return ("plan", {"steps": [dict(action=name, **args) for name, args in steps]})
+
+
+NOTEPAD = plan(("hotkey", {"keys": ["win"]}), ("wait", {"ms": 500}), ("type_text", {"text": "notepad"}),
+               ("hotkey", {"keys": ["enter"]}), ("wait", {"ms": 1000}), ("type_text", {"text": "hello"}),
+               ("done", {"reason": "typed"}))
+
+
+async def test_a_plan_is_expanded_into_queued_actions_and_can_finish_in_one_request():
+    async with Rig([[NOTEPAD]]) as r:
+        r.say("open notepad and type hello")
+        await until(lambda: "complete" in r.kinds() and len(r.got) == 7)
+        assert [a.name for a in r.got] == ["hotkey", "wait", "type_text", "hotkey", "wait", "type_text", "done"]
+        assert all((a.frame_id, a.intent_version) == (1, 1) for a in r.got)
+        assert len(r.adapter.calls) == 1 and r.intents.current.done
+        assert [e.action.name for e in r.events if e.kind == "action"][0] == "hotkey"  # steps, not the plan
+
+
+async def test_plan_steps_are_queued_the_moment_the_plan_arrives():
+    async with Rig([[NOTEPAD, 5.0]], execute=False) as r:
+        r.say("open notepad and type hello")
+        await until(lambda: len(r.queue) == 7)  # before the stream ends
+
+
+async def test_a_click_after_a_screen_change_is_deferred_to_a_fresh_frame(caplog):
+    caplog.set_level(logging.INFO, logger="realtime_cua.infer")
+    script = [[plan(("hotkey", {"keys": ["win", "e"]}), ("wait", {"ms": 800}), ("click", {"x": 100, "y": 200}),
+                    ("type_text", {"text": "docs"}), ("done", {}))],
+              [("click", {"x": 120, "y": 210}), ("done", {})]]
+    async with Rig(script) as r:
+        r.say("open documents in explorer")
+        await asyncio.sleep(0.03)
+        r.frames.publish("frame-2")  # the screen changed after win+e
+        await until(lambda: "complete" in r.kinds() and len(r.got) == 4)
+        assert [a.name for a in r.got] == ["hotkey", "wait", "click", "done"]
+        assert r.got[2].args == {"x": 120, "y": 210} and r.got[2].frame_id == 2
+        deferred = next(e for e in r.events if e.kind == "deferred")
+        assert deferred.count == 3 and "click(100,200)" in deferred.message
+        assert len(r.adapter.calls) == 2
+    assert "deferred to fresh frame" in caplog.text
+
+
+async def test_the_rule_also_covers_separate_calls_in_one_response():
+    script = [[("hotkey", {"keys": ["win"]}), ("click", {"x": 5, "y": 5}), ("done", {})], [("done", {})]]
+    async with Rig(script) as r:
+        r.say("open start and click")
+        await until(lambda: "complete" in r.kinds() and len(r.got) == 2)
+        assert [a.name for a in r.got] == ["hotkey", "done"]
+        assert len(r.adapter.calls) == 2  # the click was asked for again on a fresh frame
+
+
+async def test_a_plan_respects_the_action_cap():
+    cfg = InferConfig(settle_timeout_s=0.01, poll_s=0.005, max_actions_per_task=3)
+    async with Rig([[NOTEPAD]], config=cfg, execute=False) as r:
+        r.say("open notepad and type hello")
+        await until(lambda: "gave_up" in r.kinds())
+        assert len(r.queue) == 3 and not r.intents.current.done

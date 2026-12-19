@@ -54,6 +54,13 @@ def test_the_three_instructions(probe):
                                          ("hotkey", {"keys": ["enter"]}), ("wait", {"ms": 1000}),
                                          ("type_text", {"text": "hello"}), ("done", {})), True, True),
     ("open Notepad and type hello", acts(("hotkey", {"keys": ["win"]})), False, False),
+    ("open Notepad and type hello", acts(("hotkey", {"keys": ["win", "r"]}), ("wait", {"ms": 400}),
+                                         ("type_text", {"text": "notepad"}), ("hotkey", {"keys": ["enter"]}),
+                                         ("type_text", {"text": "hello"})), True, True),
+    ("open Notepad and type hello", acts(("hotkey", {"keys": ["win", "r"]}), ("type_text", {"text": "calc"})),
+     False, False),
+    ("open Notepad and type hello", acts(("hotkey", {"keys": ["ctrl", "r"]}), ("type_text", {"text": "notepad"})),
+     False, False),
     ("open Settings", acts(("hotkey", {"keys": ["win", "i"]}), ("done", {})), True, True),
     ("open Settings", acts(("hotkey", {"keys": ["ctrl", ","]})), False, False),
     ("open Settings", [], False, False),
@@ -130,3 +137,33 @@ def test_rows_are_written_to_csv(probe, tmp_path):
     assert back[0]["model"] == "m" and back[0]["first_action_ms"] == "812.3" and back[0]["correct"] == "True"
     probe.write_csv(rows, path, append=True)
     assert len(list(csv.DictReader(path.open(encoding="utf-8")))) == 2
+
+
+def test_configurations(probe):
+    (noplan,) = probe.CONFIGS["noplan"]
+    (with_plan,) = probe.CONFIGS["plan"]
+    assert noplan == ("noplan", "v2", "minimal", 960, False)
+    assert with_plan == ("plan", "v3", "minimal", 960, True)
+
+
+async def test_plan_calls_are_judged_on_their_steps(probe):
+    steps = [{"action": "hotkey", "keys": ["win"]}, {"action": "type_text", "text": "notepad"},
+             {"action": "hotkey", "keys": ["enter"]}, {"action": "type_text", "text": "hello"}, {"action": "done"}]
+    rows = await probe.run_model("m", FakeAdapter([[("plan", {"steps": steps})]] * 3), b"j", (1920, 1080), reps=1,
+                                 label="plan", prompt="v3", width=960, height=540, thinking="minimal")
+    notepad = rows[1]
+    assert notepad["correct"] and notepad["full_plan"] and notepad["n_actions"] == 5
+    assert notepad["actions"].startswith("plan[hotkey(win); type_text(\"notepad\")")
+
+
+async def test_calls_to_one_model_are_spaced_to_respect_a_per_minute_limit(probe):
+    import time
+    adapter = FakeAdapter([[("hotkey", {"keys": ["win"]})]] * 3)
+    t0 = time.perf_counter()
+    rows = await probe.run_model("m", adapter, b"j", (1920, 1080), reps=1, label="x", prompt="v2", width=960,
+                                 height=540, thinking="minimal", min_interval_s=0.05)
+    assert len(rows) == 3 and time.perf_counter() - t0 >= 0.1  # 3 calls, 2 gaps
+
+
+def test_default_spacing_keeps_under_the_free_tier_limit(probe):
+    assert probe.parse_args([]).min_interval >= 4.0  # 15 requests/minute or fewer
